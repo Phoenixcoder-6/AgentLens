@@ -55,6 +55,8 @@ class StorageWriter:
         """
         ts = _iso(run.timestamp)
         status_str = run.status.value if hasattr(run.status, "value") else str(run.status)
+        t_id = getattr(run, "tenant_id", "default") or "default"
+        o_id = getattr(run, "org_id", "default") or "default"
 
         with self.db.connection() as conn:
             # 1. Insert the run row
@@ -70,6 +72,8 @@ class StorageWriter:
                 trace_json=trace_json,
                 expected_output=run.expected_output,
                 conn=conn,
+                tenant_id=t_id,
+                org_id=o_id,
             )
 
             # 2. Insert each step + its metrics
@@ -85,6 +89,8 @@ class StorageWriter:
         """Write one step row and its per-step metrics."""
         ts = _iso(step.timestamp)
         status_str = step.status.value if hasattr(step.status, "value") else str(step.status)
+        t_id = getattr(step, "tenant_id", "default") or "default"
+        o_id = getattr(step, "org_id", "default") or "default"
 
         self.db.insert_step(
             run_id=run_id,
@@ -100,6 +106,8 @@ class StorageWriter:
             timestamp=ts,
             schema_version=SCHEMA_VERSION,
             conn=conn,
+            tenant_id=t_id,
+            org_id=o_id,
         )
 
         # Write latency metric
@@ -113,6 +121,8 @@ class StorageWriter:
             timestamp=ts,
             schema_version=SCHEMA_VERSION,
             conn=conn,
+            tenant_id=t_id,
+            org_id=o_id,
         )
 
         # Write execution_time_ms (wall-clock = latency for current pipeline)
@@ -126,6 +136,8 @@ class StorageWriter:
             timestamp=ts,
             schema_version=SCHEMA_VERSION,
             conn=conn,
+            tenant_id=t_id,
+            org_id=o_id,
         )
 
         # Write token metrics — always write rows so MetricsAnalyzer can read them
@@ -145,6 +157,8 @@ class StorageWriter:
                 timestamp=ts,
                 schema_version=SCHEMA_VERSION,
                 conn=conn,
+                tenant_id=t_id,
+                org_id=o_id,
             )
 
 

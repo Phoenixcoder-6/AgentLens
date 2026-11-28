@@ -83,7 +83,9 @@ CREATE TABLE IF NOT EXISTS runs (
     schema_version   TEXT NOT NULL,
     trace_path       TEXT,
     trace_json       JSONB,
-    expected_output  TEXT
+    expected_output  TEXT,
+    tenant_id        TEXT NOT NULL DEFAULT 'default',
+    org_id           TEXT NOT NULL DEFAULT 'default'
 );
 """.strip()
 
@@ -102,6 +104,8 @@ CREATE TABLE IF NOT EXISTS steps (
     error              TEXT,
     timestamp          TIMESTAMPTZ NOT NULL,
     schema_version     TEXT NOT NULL,
+    tenant_id          TEXT NOT NULL DEFAULT 'default',
+    org_id             TEXT NOT NULL DEFAULT 'default',
     CONSTRAINT uq_pg_run_step UNIQUE (run_id, step)
 );
 """.strip()
@@ -117,7 +121,9 @@ CREATE TABLE IF NOT EXISTS analysis (
     confidence     DOUBLE PRECISION DEFAULT 0.0,
     details_json   JSONB,
     timestamp      TIMESTAMPTZ NOT NULL,
-    schema_version TEXT NOT NULL
+    schema_version TEXT NOT NULL,
+    tenant_id      TEXT NOT NULL DEFAULT 'default',
+    org_id         TEXT NOT NULL DEFAULT 'default'
 );
 """.strip()
 
@@ -131,7 +137,9 @@ CREATE TABLE IF NOT EXISTS metrics (
     metric_value   DOUBLE PRECISION,
     metric_unit    TEXT DEFAULT '',
     timestamp      TIMESTAMPTZ NOT NULL,
-    schema_version TEXT NOT NULL
+    schema_version TEXT NOT NULL,
+    tenant_id      TEXT NOT NULL DEFAULT 'default',
+    org_id         TEXT NOT NULL DEFAULT 'default'
 );
 """.strip()
 
@@ -156,6 +164,11 @@ PG_INDICES = [
     "CREATE INDEX IF NOT EXISTS idx_pg_analysis_run_step ON analysis(run_id, step);",
     "CREATE INDEX IF NOT EXISTS idx_pg_rule_matches_rule_id ON rule_matches(rule_id);",
     "CREATE INDEX IF NOT EXISTS idx_pg_rule_matches_run_id ON rule_matches(run_id);",
+    "CREATE INDEX IF NOT EXISTS idx_pg_runs_tenant_timestamp ON runs(tenant_id, timestamp DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_pg_runs_tenant_run_id ON runs(tenant_id, run_id);",
+    "CREATE INDEX IF NOT EXISTS idx_pg_steps_tenant_run_id ON steps(tenant_id, run_id);",
+    "CREATE INDEX IF NOT EXISTS idx_pg_analysis_tenant_run_id ON analysis(tenant_id, run_id);",
+    "CREATE INDEX IF NOT EXISTS idx_pg_metrics_tenant_run_id ON metrics(tenant_id, run_id);",
 ]
 
 PG_ALL_DDL = [
@@ -461,6 +474,8 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
         """Persist a complete NormalizedRun, steps, and metrics."""
         ts = _iso(run.timestamp)
         status_str = run.status.value if hasattr(run.status, "value") else str(run.status)
+        t_id = getattr(run, "tenant_id", "default") or "default"
+        o_id = getattr(run, "org_id", "default") or "default"
 
         if self.mock_mode:
             self._mock_store.runs[run.run_id] = {
@@ -474,6 +489,8 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
                 "trace_path": trace_path,
                 "trace_json": trace_json,
                 "expected_output": run.expected_output,
+                "tenant_id": t_id,
+                "org_id": o_id,
             }
 
             for step in run.steps:
@@ -481,6 +498,8 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
                     step.status.value if hasattr(step.status, "value") else str(step.status)
                 )
                 step_ts = _iso(step.timestamp)
+                s_tid = getattr(step, "tenant_id", t_id) or t_id
+                s_oid = getattr(step, "org_id", o_id) or o_id
                 self._mock_store.steps.append(
                     {
                         "run_id": run.run_id,
@@ -495,6 +514,8 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
                         "error": step.error,
                         "timestamp": step_ts,
                         "schema_version": SCHEMA_VERSION,
+                        "tenant_id": s_tid,
+                        "org_id": s_oid,
                     }
                 )
 
@@ -509,6 +530,8 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
                         "metric_unit": "ms",
                         "timestamp": step_ts,
                         "schema_version": SCHEMA_VERSION,
+                        "tenant_id": s_tid,
+                        "org_id": s_oid,
                     }
                 )
                 self._mock_store.metrics.append(
@@ -521,6 +544,8 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
                         "metric_unit": "tokens",
                         "timestamp": step_ts,
                         "schema_version": SCHEMA_VERSION,
+                        "tenant_id": s_tid,
+                        "org_id": s_oid,
                     }
                 )
             return
@@ -531,8 +556,8 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
         with self._live_conn.cursor() as cur:
             # 1. Upsert runs
             upsert_run_sql = """
-            INSERT INTO runs (run_id, workflow, timestamp, status, total_latency_ms, total_tokens, schema_version, trace_path, trace_json, expected_output)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            INSERT INTO runs (run_id, workflow, timestamp, status, total_latency_ms, total_tokens, schema_version, trace_path, trace_json, expected_output, tenant_id, org_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (run_id) DO UPDATE SET
                 workflow = EXCLUDED.workflow,
                 timestamp = EXCLUDED.timestamp,
@@ -542,7 +567,9 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
                 schema_version = EXCLUDED.schema_version,
                 trace_path = EXCLUDED.trace_path,
                 trace_json = EXCLUDED.trace_json,
-                expected_output = EXCLUDED.expected_output;
+                expected_output = EXCLUDED.expected_output,
+                tenant_id = EXCLUDED.tenant_id,
+                org_id = EXCLUDED.org_id;
             """
             cur.execute(
                 upsert_run_sql,
@@ -557,13 +584,15 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
                     trace_path,
                     trace_json,
                     run.expected_output,
+                    t_id,
+                    o_id,
                 ),
             )
 
             # 2. Upsert steps
             upsert_step_sql = """
-            INSERT INTO steps (run_id, step, agent, status, latency_ms, tokens_prompt, tokens_completion, tokens_total, diff_summary, error, timestamp, schema_version)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            INSERT INTO steps (run_id, step, agent, status, latency_ms, tokens_prompt, tokens_completion, tokens_total, diff_summary, error, timestamp, schema_version, tenant_id, org_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (run_id, step) DO UPDATE SET
                 agent = EXCLUDED.agent,
                 status = EXCLUDED.status,
@@ -574,13 +603,17 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
                 diff_summary = EXCLUDED.diff_summary,
                 error = EXCLUDED.error,
                 timestamp = EXCLUDED.timestamp,
-                schema_version = EXCLUDED.schema_version;
+                schema_version = EXCLUDED.schema_version,
+                tenant_id = EXCLUDED.tenant_id,
+                org_id = EXCLUDED.org_id;
             """
             for step in run.steps:
                 step_status = (
                     step.status.value if hasattr(step.status, "value") else str(step.status)
                 )
                 step_ts = _iso(step.timestamp)
+                s_tid = getattr(step, "tenant_id", t_id) or t_id
+                s_oid = getattr(step, "org_id", o_id) or o_id
                 cur.execute(
                     upsert_step_sql,
                     (
@@ -596,13 +629,15 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
                         step.error,
                         step_ts,
                         SCHEMA_VERSION,
+                        s_tid,
+                        s_oid,
                     ),
                 )
 
                 # Metrics
                 insert_metric_sql = """
-                INSERT INTO metrics (run_id, step, agent, metric_name, metric_value, metric_unit, timestamp, schema_version)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
+                INSERT INTO metrics (run_id, step, agent, metric_name, metric_value, metric_unit, timestamp, schema_version, tenant_id, org_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
                 """
                 cur.execute(
                     insert_metric_sql,
@@ -615,6 +650,8 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
                         "ms",
                         step_ts,
                         SCHEMA_VERSION,
+                        s_tid,
+                        s_oid,
                     ),
                 )
                 cur.execute(
@@ -628,21 +665,33 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
                         "tokens",
                         step_ts,
                         SCHEMA_VERSION,
+                        s_tid,
+                        s_oid,
                     ),
                 )
 
         self._live_conn.commit()
 
-    def get_run(self, run_id: str) -> dict[str, Any] | None:
-        """Fetch a single run by run_id."""
+    def get_run(self, run_id: str, tenant_id: str | None = None) -> dict[str, Any] | None:
+        """Fetch a single run by run_id, optionally scoped by tenant_id."""
         if self.mock_mode:
-            return self._mock_store.runs.get(run_id)
+            r = self._mock_store.runs.get(run_id)
+            if r is not None and tenant_id is not None:
+                if r.get("tenant_id", "default") != tenant_id:
+                    return None
+            return r
 
         if self._live_conn is None:
             self._live_conn = self._connect_with_retry()
 
         with self._live_conn.cursor() as cur:
-            cur.execute("SELECT * FROM runs WHERE run_id = %s;", (run_id,))
+            if tenant_id is not None:
+                cur.execute(
+                    "SELECT * FROM runs WHERE run_id = %s AND tenant_id = %s;",
+                    (run_id, tenant_id),
+                )
+            else:
+                cur.execute("SELECT * FROM runs WHERE run_id = %s;", (run_id,))
             row = cur.fetchone()
             if row is None:
                 return None
@@ -654,10 +703,13 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
         limit: int = 50,
         status_filter: str | None = None,
         workflow_filter: str | None = None,
+        tenant_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """List recent runs, newest first."""
+        """List recent runs, newest first, optionally scoped by tenant_id."""
         if self.mock_mode:
             results = list(self._mock_store.runs.values())
+            if tenant_id is not None:
+                results = [r for r in results if r.get("tenant_id", "default") == tenant_id]
             if status_filter:
                 results = [r for r in results if r["status"] == status_filter]
             if workflow_filter:
@@ -668,11 +720,12 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
         if self._live_conn is None:
             self._live_conn = self._connect_with_retry()
 
-        query = (
-            "SELECT run_id, workflow, timestamp, status, total_latency_ms, total_tokens FROM runs"
-        )
+        query = "SELECT run_id, workflow, timestamp, status, total_latency_ms, total_tokens, tenant_id, org_id FROM runs"
         params: list[Any] = []
         filters: list[str] = []
+        if tenant_id is not None:
+            filters.append("tenant_id = %s")
+            params.append(tenant_id)
         if status_filter:
             filters.append("status = %s")
             params.append(status_filter)
@@ -701,6 +754,8 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
         verdict: str | None = None,
         confidence: float = 0.0,
         details: dict[str, Any] | None = None,
+        tenant_id: str = "default",
+        org_id: str = "default",
     ) -> None:
         """Persist an analyzer result row."""
         if self.mock_mode:
@@ -715,6 +770,8 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
                     "details_json": json.dumps(details or {}),
                     "timestamp": timestamp,
                     "schema_version": schema_version,
+                    "tenant_id": tenant_id,
+                    "org_id": org_id,
                 }
             )
             return
@@ -723,8 +780,8 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
             self._live_conn = self._connect_with_retry()
 
         sql = """
-        INSERT INTO analysis (run_id, step, analyzer, category, verdict, confidence, details_json, timestamp, schema_version)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s);
+        INSERT INTO analysis (run_id, step, analyzer, category, verdict, confidence, details_json, timestamp, schema_version, tenant_id, org_id)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
         """
         with self._live_conn.cursor() as cur:
             cur.execute(
@@ -739,6 +796,8 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
                     json.dumps(details or {}),
                     timestamp,
                     schema_version,
+                    tenant_id,
+                    org_id,
                 ),
             )
         self._live_conn.commit()
@@ -747,10 +806,13 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
         self,
         run_id: str,
         metric_name: str | None = None,
+        tenant_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Query metrics for a specific run."""
         if self.mock_mode:
             res = [m for m in self._mock_store.metrics if m["run_id"] == run_id]
+            if tenant_id is not None:
+                res = [m for m in res if m.get("tenant_id", "default") == tenant_id]
             if metric_name:
                 res = [m for m in res if m["metric_name"] == metric_name]
             return res
@@ -760,6 +822,9 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
 
         query = "SELECT * FROM metrics WHERE run_id = %s"
         params: list[Any] = [run_id]
+        if tenant_id is not None:
+            query += " AND tenant_id = %s"
+            params.append(tenant_id)
         if metric_name:
             query += " AND metric_name = %s"
             params.append(metric_name)
@@ -771,10 +836,12 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
             colnames = [desc[0] for desc in cur.description]
             return [dict(zip(colnames, r, strict=False)) for r in rows]
 
-    def get_steps(self, run_id: str) -> list[dict[str, Any]]:
-        """Fetch all steps for a run ordered by step index."""
+    def get_steps(self, run_id: str, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        """Fetch all steps for a run ordered by step index, optionally scoped by tenant_id."""
         if self.mock_mode:
             res = [s for s in self._mock_store.steps if s["run_id"] == run_id]
+            if tenant_id is not None:
+                res = [s for s in res if s.get("tenant_id", "default") == tenant_id]
             res.sort(key=lambda s: s["step"])
             return res
 
@@ -782,7 +849,13 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
             self._live_conn = self._connect_with_retry()
 
         with self._live_conn.cursor() as cur:
-            cur.execute("SELECT * FROM steps WHERE run_id = %s ORDER BY step ASC;", (run_id,))
+            if tenant_id is not None:
+                cur.execute(
+                    "SELECT * FROM steps WHERE run_id = %s AND tenant_id = %s ORDER BY step ASC;",
+                    (run_id, tenant_id),
+                )
+            else:
+                cur.execute("SELECT * FROM steps WHERE run_id = %s ORDER BY step ASC;", (run_id,))
             rows = cur.fetchall()
             colnames = [desc[0] for desc in cur.description]
             return [dict(zip(colnames, r, strict=False)) for r in rows]

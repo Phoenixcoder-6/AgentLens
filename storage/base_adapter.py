@@ -65,9 +65,9 @@ class BaseStorageAdapter(ABC):
         pass
 
     @abstractmethod
-    def get_run(self, run_id: str) -> dict[str, Any] | None:
+    def get_run(self, run_id: str, tenant_id: str | None = None) -> dict[str, Any] | None:
         """
-        Fetch a single run by run_id.
+        Fetch a single run by run_id, optionally scoped by tenant_id.
 
         Returns:
             Dictionary of run fields, or None if not found.
@@ -80,6 +80,7 @@ class BaseStorageAdapter(ABC):
         limit: int = 50,
         status_filter: str | None = None,
         workflow_filter: str | None = None,
+        tenant_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """
         List recent runs, newest first.
@@ -88,6 +89,7 @@ class BaseStorageAdapter(ABC):
             limit: Maximum number of runs to return.
             status_filter: Filter by run status (e.g. 'SUCCESS', 'FAILED').
             workflow_filter: Filter by workflow name.
+            tenant_id: Optional tenant isolation scope.
         """
         pass
 
@@ -103,6 +105,8 @@ class BaseStorageAdapter(ABC):
         verdict: str | None = None,
         confidence: float = 0.0,
         details: dict[str, Any] | None = None,
+        tenant_id: str = "default",
+        org_id: str = "default",
     ) -> None:
         """
         Persist an analyzer result row.
@@ -117,6 +121,8 @@ class BaseStorageAdapter(ABC):
             verdict: Analyzer verdict (PASS/FAIL/WARN).
             confidence: Confidence score between 0.0 and 1.0.
             details: Arbitrary analyzer detail dictionary.
+            tenant_id: Tenant identifier.
+            org_id: Organization identifier.
         """
         pass
 
@@ -125,6 +131,7 @@ class BaseStorageAdapter(ABC):
         self,
         run_id: str,
         metric_name: str | None = None,
+        tenant_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """
         Query metrics for a specific run.
@@ -133,13 +140,14 @@ class BaseStorageAdapter(ABC):
             run_id: Run ID to query.
             metric_name: Optional filter for specific metric name
                          (e.g. 'latency_ms', 'tokens_total').
+            tenant_id: Optional tenant filter.
         """
         pass
 
     # -- Additional Standard Methods with Default / Delegated Implementations --
 
-    def get_steps(self, run_id: str) -> list[dict[str, Any]]:
-        """Fetch all steps for a run ordered by step index."""
+    def get_steps(self, run_id: str, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        """Fetch all steps for a run ordered by step index, optionally scoped by tenant_id."""
         return []
 
     def save_rule_matches(self, run_id: str, matches: list[Any]) -> int:

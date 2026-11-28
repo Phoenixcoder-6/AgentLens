@@ -221,6 +221,12 @@ class AgentStep(BaseModel):
     step: int = Field(description="Sequential step number within the run (1-indexed)")
     agent: str = Field(description="Agent name, e.g. 'researcher', 'writer', 'verifier'")
     node_type: NodeType = Field(default=NodeType.LLM)
+    tenant_id: str = Field(
+        default="default", description="Tenant identifier for multi-tenant isolation"
+    )
+    org_id: str = Field(
+        default="default", description="Organization identifier for multi-tenant grouping"
+    )
 
     # Input / output
     input: str = Field(default="", description="Raw input passed to this agent")
@@ -295,6 +301,12 @@ class RunTrace(BaseModel):
         description="Unique run identifier, e.g. 'run_8f21ac'",
     )
     workflow: str = Field(description="Workflow name, e.g. 'research_report_pipeline'")
+    tenant_id: str = Field(
+        default="default", description="Tenant identifier for multi-tenant isolation"
+    )
+    org_id: str = Field(
+        default="default", description="Organization identifier for multi-tenant grouping"
+    )
     timestamp: datetime = Field(
         default_factory=lambda: datetime.now(UTC), description="When this run started"
     )
@@ -594,6 +606,12 @@ class AnalysisBundle(BaseModel):
 
     schema_version: str = Field(default=SCHEMA_VERSION)
     run_id: str = Field(description="Links this bundle to its RunTrace")
+    tenant_id: str = Field(
+        default="default", description="Tenant identifier for multi-tenant isolation"
+    )
+    org_id: str = Field(
+        default="default", description="Organization identifier for multi-tenant grouping"
+    )
 
     # Arbiter verdict
     primary_cause: FailureCategory = Field(description="The single most likely failure category")

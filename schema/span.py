@@ -50,6 +50,14 @@ class TraceSpan(BaseModel):
     trace_id: str = Field(
         description="Run ID linking this span to its parent RunTrace",
     )
+    tenant_id: str = Field(
+        default="default",
+        description="Tenant identifier for multi-tenant isolation",
+    )
+    org_id: str = Field(
+        default="default",
+        description="Organization identifier for multi-tenant grouping",
+    )
     parent_span_id: str | None = Field(
         default=None,
         description="Span ID of the parent in the DAG / tree hierarchy",
@@ -240,6 +248,9 @@ def steps_to_spans(steps: list[Any], run_id: str = "") -> list[TraceSpan]:
         tokens = getattr(step, "tokens", None)
         tok_usage = tokens if isinstance(tokens, TokenUsage) else TokenUsage()
 
+        t_id = getattr(step, "tenant_id", "default") or "default"
+        o_id = getattr(step, "org_id", "default") or "default"
+
         agent_span = TraceSpan(
             span_id=span_id,
             trace_id=eff_run_id,
@@ -254,6 +265,8 @@ def steps_to_spans(steps: list[Any], run_id: str = "") -> list[TraceSpan]:
             input=getattr(step, "input", ""),
             output=getattr(step, "output", ""),
             tokens=tok_usage,
+            tenant_id=t_id,
+            org_id=o_id,
             attributes={
                 "step": step_num,
                 "prompt": getattr(step, "prompt", ""),
@@ -282,6 +295,8 @@ def steps_to_spans(steps: list[Any], run_id: str = "") -> list[TraceSpan]:
                 error=tc.get("error"),
                 input=tc.get("input") or tc.get("args") or "",
                 output=tc.get("output") or tc.get("result") or "",
+                tenant_id=t_id,
+                org_id=o_id,
                 attributes={"tool_index": t_idx + 1},
             )
             spans.append(tool_span)
@@ -347,6 +362,8 @@ def spans_to_steps(spans: list[TraceSpan], run_id: str = "") -> list[Any]:
             status=s.status,
             error=s.error,
             timestamp=s.start_time,
+            tenant_id=s.tenant_id,
+            org_id=s.org_id,
         )
         steps.append(step_obj)
         prev_step_str = str(step_obj.step)

@@ -52,7 +52,9 @@ CREATE TABLE IF NOT EXISTS runs (
     schema_version   TEXT NOT NULL,
     trace_path       TEXT,
     trace_json       TEXT,
-    expected_output  TEXT
+    expected_output  TEXT,
+    tenant_id        TEXT NOT NULL DEFAULT 'default',
+    org_id           TEXT NOT NULL DEFAULT 'default'
 );
 """
 
@@ -71,6 +73,8 @@ CREATE TABLE IF NOT EXISTS steps (
     error              TEXT,
     timestamp          TEXT NOT NULL,
     schema_version     TEXT NOT NULL,
+    tenant_id          TEXT NOT NULL DEFAULT 'default',
+    org_id             TEXT NOT NULL DEFAULT 'default',
     FOREIGN KEY (run_id) REFERENCES runs(run_id),
     UNIQUE (run_id, step)
 );
@@ -88,6 +92,8 @@ CREATE TABLE IF NOT EXISTS analysis (
     details_json   TEXT,
     timestamp      TEXT NOT NULL,
     schema_version TEXT NOT NULL,
+    tenant_id      TEXT NOT NULL DEFAULT 'default',
+    org_id         TEXT NOT NULL DEFAULT 'default',
     FOREIGN KEY (run_id) REFERENCES runs(run_id)
 );
 """
@@ -102,7 +108,9 @@ CREATE TABLE IF NOT EXISTS metrics (
     metric_value   REAL,
     metric_unit    TEXT DEFAULT '',
     timestamp      TEXT NOT NULL,
-    schema_version TEXT NOT NULL
+    schema_version TEXT NOT NULL,
+    tenant_id      TEXT NOT NULL DEFAULT 'default',
+    org_id         TEXT NOT NULL DEFAULT 'default'
 );
 """
 
@@ -146,6 +154,14 @@ _CREATE_SECONDARY_INDICES = [
     "CREATE INDEX IF NOT EXISTS idx_metrics_run_name ON metrics(run_id, metric_name);",
     "CREATE INDEX IF NOT EXISTS idx_runs_timestamp ON runs(timestamp DESC);",
     "CREATE INDEX IF NOT EXISTS idx_steps_run_status ON steps(run_id, status);",
+]
+
+_CREATE_TENANT_INDICES = [
+    "CREATE INDEX IF NOT EXISTS idx_runs_tenant_timestamp ON runs(tenant_id, timestamp DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_runs_tenant_run_id ON runs(tenant_id, run_id);",
+    "CREATE INDEX IF NOT EXISTS idx_steps_tenant_run_id ON steps(tenant_id, run_id);",
+    "CREATE INDEX IF NOT EXISTS idx_analysis_tenant_run_id ON analysis(tenant_id, run_id);",
+    "CREATE INDEX IF NOT EXISTS idx_metrics_tenant_run_id ON metrics(tenant_id, run_id);",
 ]
 
 _ALL_DDL = [
@@ -432,6 +448,24 @@ class DatabaseManager:
                 "foreign_keys": fk,
             }
 
+    def _migrate_tenant_columns(self, conn: sqlite3.Connection) -> None:
+        """Add tenant_id and org_id to existing SQLite tables if not present (Day 71 Multi-Tenancy)."""
+        tables = ("runs", "steps", "analysis", "metrics")
+        for table in tables:
+            try:
+                cursor = conn.execute(f"PRAGMA table_info({table});")
+                existing_cols = {row[1] for row in cursor.fetchall()}
+                if "tenant_id" not in existing_cols:
+                    conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'"
+                    )
+                if "org_id" not in existing_cols:
+                    conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN org_id TEXT NOT NULL DEFAULT 'default'"
+                    )
+            except sqlite3.OperationalError:
+                pass
+
     def initialize(self) -> None:
         """Create all tables and indices if they do not already exist."""
         with self.connection() as conn:
@@ -443,6 +477,16 @@ class DatabaseManager:
                 conn.execute("ALTER TABLE runs ADD COLUMN expected_output TEXT")
             except sqlite3.OperationalError:
                 pass  # Column already exists
+
+            # Multi-tenant migration: add tenant_id and org_id to existing tables
+            self._migrate_tenant_columns(conn)
+
+            # Create compound tenant indices after columns are guaranteed to exist
+            for tenant_idx_ddl in _CREATE_TENANT_INDICES:
+                try:
+                    conn.execute(tenant_idx_ddl)
+                except sqlite3.OperationalError:
+                    pass
 
             # Run ANALYZE for cost-based query planner statistics (Day 68)
             try:
@@ -465,6 +509,8 @@ class DatabaseManager:
         trace_json: str | None = None,
         expected_output: str | None = None,
         conn: sqlite3.Connection | None = None,
+        tenant_id: str = "default",
+        org_id: str = "default",
     ) -> None:
         """Insert or replace a run record."""
 
@@ -474,8 +520,9 @@ class DatabaseManager:
                 INSERT OR REPLACE INTO runs
                     (run_id, workflow, timestamp, status,
                      total_latency_ms, total_tokens, schema_version,
-                     trace_path, trace_json, expected_output)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     trace_path, trace_json, expected_output,
+                     tenant_id, org_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -488,6 +535,8 @@ class DatabaseManager:
                     trace_path,
                     trace_json,
                     expected_output,
+                    tenant_id,
+                    org_id,
                 ),
             )
 
@@ -497,10 +546,16 @@ class DatabaseManager:
             with self.connection() as c:
                 _exec(c)
 
-    def get_run(self, run_id: str) -> dict[str, Any] | None:
-        """Fetch a run row by run_id. Returns None if not found."""
+    def get_run(self, run_id: str, tenant_id: str | None = None) -> dict[str, Any] | None:
+        """Fetch a run row by run_id, optionally scoped by tenant_id. Returns None if not found."""
         with self.connection() as conn:
-            row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            if tenant_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM runs WHERE run_id = ? AND tenant_id = ?",
+                    (run_id, tenant_id),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         return dict(row) if row else None
 
     def list_runs(
@@ -508,13 +563,15 @@ class DatabaseManager:
         limit: int = 50,
         status_filter: str | None = None,
         workflow_filter: str | None = None,
+        tenant_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """List run summaries, newest first."""
-        query = (
-            "SELECT run_id, workflow, timestamp, status, total_latency_ms, total_tokens FROM runs"
-        )
+        """List run summaries, newest first, optionally scoped by tenant_id."""
+        query = "SELECT run_id, workflow, timestamp, status, total_latency_ms, total_tokens, tenant_id, org_id FROM runs"
         params: list[Any] = []
         filters = []
+        if tenant_id is not None:
+            filters.append("tenant_id = ?")
+            params.append(tenant_id)
         if status_filter:
             filters.append("status = ?")
             params.append(status_filter)
@@ -547,6 +604,8 @@ class DatabaseManager:
         schema_version: str,
         error: str | None = None,
         conn: sqlite3.Connection | None = None,
+        tenant_id: str = "default",
+        org_id: str = "default",
     ) -> None:
         """Insert or replace a step record."""
 
@@ -556,8 +615,9 @@ class DatabaseManager:
                 INSERT OR REPLACE INTO steps
                     (run_id, step, agent, status, latency_ms,
                      tokens_prompt, tokens_completion, tokens_total,
-                     diff_summary, error, timestamp, schema_version)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     diff_summary, error, timestamp, schema_version,
+                     tenant_id, org_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -572,6 +632,8 @@ class DatabaseManager:
                     error,
                     timestamp,
                     schema_version,
+                    tenant_id,
+                    org_id,
                 ),
             )
 
@@ -581,13 +643,23 @@ class DatabaseManager:
             with self.connection() as c:
                 _exec(c)
 
-    def get_steps_for_run(self, run_id: str) -> list[dict[str, Any]]:
-        """Fetch all steps for a run, ordered by step number."""
+    def get_steps_for_run(
+        self,
+        run_id: str,
+        tenant_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch all steps for a run, ordered by step number, optionally scoped by tenant_id."""
         with self.connection() as conn:
-            rows = conn.execute(
-                "SELECT * FROM steps WHERE run_id = ? ORDER BY step ASC",
-                (run_id,),
-            ).fetchall()
+            if tenant_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM steps WHERE run_id = ? AND tenant_id = ? ORDER BY step ASC",
+                    (run_id, tenant_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM steps WHERE run_id = ? ORDER BY step ASC",
+                    (run_id,),
+                ).fetchall()
         return [dict(r) for r in rows]
 
     # ── Analysis ──────────────────────────────────────────────────────────────
@@ -604,6 +676,8 @@ class DatabaseManager:
         confidence: float = 0.0,
         details: dict | None = None,
         conn: sqlite3.Connection | None = None,
+        tenant_id: str = "default",
+        org_id: str = "default",
     ) -> None:
         """Insert an analysis result row."""
 
@@ -612,8 +686,9 @@ class DatabaseManager:
                 """
                 INSERT INTO analysis
                     (run_id, step, analyzer, category, verdict,
-                     confidence, details_json, timestamp, schema_version)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     confidence, details_json, timestamp, schema_version,
+                     tenant_id, org_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -625,6 +700,8 @@ class DatabaseManager:
                     json.dumps(details or {}),
                     timestamp,
                     schema_version,
+                    tenant_id,
+                    org_id,
                 ),
             )
 
@@ -633,6 +710,27 @@ class DatabaseManager:
         else:
             with self.connection() as c:
                 _exec(c)
+
+    def get_analysis_for_run(
+        self,
+        run_id: str,
+        analyzer: str | None = None,
+        tenant_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch all analysis records for a run, optionally filtered by analyzer and tenant_id."""
+        query = "SELECT * FROM analysis WHERE run_id = ?"
+        params: list[Any] = [run_id]
+        if tenant_id is not None:
+            query += " AND tenant_id = ?"
+            params.append(tenant_id)
+        if analyzer:
+            query += " AND analyzer = ?"
+            params.append(analyzer)
+        query += " ORDER BY id ASC"
+
+        with self.connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [dict(r) for r in rows]
 
     def save_blast_radius(
         self,
@@ -648,6 +746,8 @@ class DatabaseManager:
         if hasattr(ts, "isoformat"):
             ts = ts.isoformat()
         schema_ver = report_dict.get("schema_version", "1.0")
+        t_id = report_dict.get("tenant_id", "default") or "default"
+        o_id = report_dict.get("org_id", "default") or "default"
 
         self.insert_analysis(
             run_id=run_id,
@@ -659,6 +759,8 @@ class DatabaseManager:
             timestamp=str(ts),
             schema_version=schema_ver,
             conn=conn,
+            tenant_id=t_id,
+            org_id=o_id,
         )
 
         wasted_tokens = report_dict.get("wasted_tokens", {})
@@ -672,7 +774,15 @@ class DatabaseManager:
         ratio = float(report_dict.get("tainted_steps_ratio", 0.0))
 
         self.insert_metric(
-            run_id, "wasted_cost_usd", cost_usd, str(ts), schema_ver, metric_unit="USD", conn=conn
+            run_id,
+            "wasted_cost_usd",
+            cost_usd,
+            str(ts),
+            schema_ver,
+            metric_unit="USD",
+            conn=conn,
+            tenant_id=t_id,
+            org_id=o_id,
         )
         self.insert_metric(
             run_id,
@@ -682,6 +792,8 @@ class DatabaseManager:
             schema_ver,
             metric_unit="tokens",
             conn=conn,
+            tenant_id=t_id,
+            org_id=o_id,
         )
         self.insert_metric(
             run_id,
@@ -691,6 +803,8 @@ class DatabaseManager:
             schema_ver,
             metric_unit="ms",
             conn=conn,
+            tenant_id=t_id,
+            org_id=o_id,
         )
         self.insert_metric(
             run_id,
@@ -700,15 +814,23 @@ class DatabaseManager:
             schema_ver,
             metric_unit="ratio",
             conn=conn,
+            tenant_id=t_id,
+            org_id=o_id,
         )
 
-    def get_blast_radius(self, run_id: str) -> dict[str, Any] | None:
-        """Fetch the most recent blast radius analysis record for a run."""
+    def get_blast_radius(self, run_id: str, tenant_id: str | None = None) -> dict[str, Any] | None:
+        """Fetch the most recent blast radius analysis record for a run, optionally scoped by tenant_id."""
         with self.connection() as conn:
-            row = conn.execute(
-                "SELECT details_json FROM analysis WHERE run_id = ? AND analyzer = 'blast_radius' ORDER BY id DESC LIMIT 1",
-                (run_id,),
-            ).fetchone()
+            if tenant_id is not None:
+                row = conn.execute(
+                    "SELECT details_json FROM analysis WHERE run_id = ? AND tenant_id = ? AND analyzer = 'blast_radius' ORDER BY id DESC LIMIT 1",
+                    (run_id, tenant_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT details_json FROM analysis WHERE run_id = ? AND analyzer = 'blast_radius' ORDER BY id DESC LIMIT 1",
+                    (run_id,),
+                ).fetchone()
         if not row or not row["details_json"]:
             return None
         try:
@@ -731,6 +853,8 @@ class DatabaseManager:
             ts = ts.isoformat()
         schema_ver = patch_dict.get("schema_version", "1.0")
         conf = float(patch_dict.get("confidence", 0.9))
+        t_id = patch_dict.get("tenant_id", "default") or "default"
+        o_id = patch_dict.get("org_id", "default") or "default"
 
         self.insert_analysis(
             run_id=run_id,
@@ -742,15 +866,27 @@ class DatabaseManager:
             timestamp=str(ts),
             schema_version=schema_ver,
             conn=conn,
+            tenant_id=t_id,
+            org_id=o_id,
         )
 
-    def get_remediation_patch(self, run_id: str) -> dict[str, Any] | None:
-        """Fetch the most recent prompt remediation patch record for a run."""
+    def get_remediation_patch(
+        self,
+        run_id: str,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Fetch the most recent prompt remediation patch record for a run, optionally scoped by tenant_id."""
         with self.connection() as conn:
-            row = conn.execute(
-                "SELECT details_json FROM analysis WHERE run_id = ? AND analyzer = 'prompt_fixer' ORDER BY id DESC LIMIT 1",
-                (run_id,),
-            ).fetchone()
+            if tenant_id is not None:
+                row = conn.execute(
+                    "SELECT details_json FROM analysis WHERE run_id = ? AND tenant_id = ? AND analyzer = 'prompt_fixer' ORDER BY id DESC LIMIT 1",
+                    (run_id, tenant_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT details_json FROM analysis WHERE run_id = ? AND analyzer = 'prompt_fixer' ORDER BY id DESC LIMIT 1",
+                    (run_id,),
+                ).fetchone()
         if not row or not row["details_json"]:
             return None
         try:
@@ -771,6 +907,8 @@ class DatabaseManager:
         agent: str | None = None,
         metric_unit: str = "",
         conn: sqlite3.Connection | None = None,
+        tenant_id: str = "default",
+        org_id: str = "default",
     ) -> None:
         """Insert a named metric row."""
 
@@ -779,8 +917,9 @@ class DatabaseManager:
                 """
                 INSERT INTO metrics
                     (run_id, step, agent, metric_name, metric_value,
-                     metric_unit, timestamp, schema_version)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                     metric_unit, timestamp, schema_version,
+                     tenant_id, org_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -791,6 +930,8 @@ class DatabaseManager:
                     metric_unit,
                     timestamp,
                     schema_version,
+                    tenant_id,
+                    org_id,
                 ),
             )
 
@@ -800,7 +941,24 @@ class DatabaseManager:
             with self.connection() as c:
                 _exec(c)
 
-    def get_metrics_for_run(self, run_id: str) -> list[dict[str, Any]]:
+    def get_metrics_for_run(
+        self,
+        run_id: str,
+        tenant_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch all metrics for a run, optionally scoped by tenant_id."""
+        with self.connection() as conn:
+            if tenant_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM metrics WHERE run_id = ? AND tenant_id = ? ORDER BY step ASC, metric_name ASC",
+                    (run_id, tenant_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM metrics WHERE run_id = ? ORDER BY step ASC, metric_name ASC",
+                    (run_id,),
+                ).fetchall()
+        return [dict(r) for r in rows]
         """Fetch all metrics for a run."""
         with self.connection() as conn:
             rows = conn.execute(
