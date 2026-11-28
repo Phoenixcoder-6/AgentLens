@@ -116,7 +116,7 @@ def check_2_granular_scopes() -> bool:
     principal = SecurityPrincipal(
         user_id="analyst_bob",
         tenant_id="tenant_finance",
-        scopes={"runs:read", "analysis:read"},
+        scopes=["runs:read", "analysis:read"],
     )
 
     if not principal.has_scope("runs:read"):
@@ -136,7 +136,7 @@ def check_2_granular_scopes() -> bool:
     admin_principal = SecurityPrincipal(
         user_id="root",
         tenant_id="default",
-        scopes={"*"},
+        scopes=["*"],
     )
     for scope in [
         ApiScope.TRACES_WRITE,
