@@ -2,6 +2,8 @@
   "schema_version": "1.0",
   "run_id": "demo_heuristic_p3_workflow",
   "workflow": "research_report_pipeline",
+  "tenant_id": "default",
+  "org_id": "default",
   "timestamp": "2026-10-09T12:15:00+00:00",
   "steps": [
     {
@@ -10,6 +12,8 @@
       "step": 1,
       "agent": "researcher",
       "node_type": "llm",
+      "tenant_id": "default",
+      "org_id": "default",
       "input": "{\"topic\": \"Global Semiconductor Supply Chain Resilience\"}",
       "output": "{\"research_findings\": \"TSMC, ASML, and Samsung account for primary EUV lithography capacity.\", \"source_count\": 5, \"entity_count\": 6}",
       "expected_output": null,
@@ -63,6 +67,8 @@
       "step": 2,
       "agent": "writer",
       "node_type": "llm",
+      "tenant_id": "default",
+      "org_id": "default",
       "input": "{\"topic\": \"Global Semiconductor Supply Chain Resilience\", \"research_findings\": \"TSMC, ASML, and Samsung account for primary EUV lithography capacity.\", \"source_count\": 5, \"entity_count\": 6}",
       "output": "{\"written_report\": \"Analysis of EUV lithography bottlenecks across TSMC, ASML, and Samsung.\", \"source_count\": 5, \"entity_count\": 6}",
       "expected_output": null,

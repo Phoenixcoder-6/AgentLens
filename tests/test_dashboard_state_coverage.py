@@ -340,7 +340,7 @@ class TestListRunsCoverage:
             },
         ]
 
-        db.get_steps_for_run.side_effect = lambda run_id: {
+        db.get_steps_for_run.side_effect = lambda run_id, tenant_id=None: {
             "r1": [
                 {
                     "agent": "researcher",
@@ -362,7 +362,7 @@ class TestListRunsCoverage:
             ],
         }[run_id]
 
-        db.get_run.side_effect = lambda run_id: {
+        db.get_run.side_effect = lambda run_id, tenant_id=None: {
             "r1": {
                 "trace_json": json.dumps(
                     {"steps": [{"handoff": {"input_state": {"topic": "AI research"}}}]}
