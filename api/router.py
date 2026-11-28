@@ -42,6 +42,12 @@ if str(_ROOT) not in sys.path:
 
 import dashboard.state as _state  # noqa: E402
 from analyzers.worker import get_job_manager  # noqa: E402
+from api.auth import (  # noqa: E402
+    ApiScope,
+    SecurityPrincipal,
+    get_current_principal,
+    require_scope,
+)
 from api.metrics import generate_prometheus_metrics  # noqa: E402
 
 # ── Optional auth ─────────────────────────────────────────────────────────────
@@ -168,13 +174,21 @@ class OTLPResponse(BaseModel):
 _START_TIME = datetime.datetime.now(datetime.UTC)
 
 # ── Router ────────────────────────────────────────────────────────────────────
-router = APIRouter(dependencies=[Depends(verify_api_key)])
+router = APIRouter(dependencies=[Depends(get_current_principal)])
 
 
 @router.get("/runs", response_model=list[RunSummary])
-def list_runs(limit: int = 50) -> list[RunSummary]:
-    """List runs with cached verdict levels, newest first."""
-    rows = _state.list_runs(limit=limit)
+def list_runs(
+    limit: int = 50,
+    principal: SecurityPrincipal = Depends(require_scope(ApiScope.RUNS_READ)),
+) -> list[RunSummary]:
+    """List runs with cached verdict levels, newest first, scoped by tenant."""
+    effective_tenant = (
+        None
+        if (principal.has_scope(ApiScope.ALL) and principal.tenant_id == "default")
+        else principal.tenant_id
+    )
+    rows = _state.list_runs(limit=limit, tenant_id=effective_tenant)
     return [
         RunSummary(
             run_id=r.run_id,
@@ -192,14 +206,22 @@ def list_runs(limit: int = 50) -> list[RunSummary]:
 
 
 @router.get("/runs/{run_id}", response_model=RunDetail)
-def get_run(run_id: str) -> RunDetail:
+def get_run(
+    run_id: str,
+    principal: SecurityPrincipal = Depends(require_scope(ApiScope.RUNS_READ)),
+) -> RunDetail:
     """Full run detail including step list."""
     db = _state.get_db()
-    row = db.get_run(run_id)
+    effective_tenant = (
+        None
+        if (principal.has_scope(ApiScope.ALL) and principal.tenant_id == "default")
+        else principal.tenant_id
+    )
+    row = db.get_run(run_id, tenant_id=effective_tenant)
     if not row:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
 
-    steps = _state.get_steps(run_id)
+    steps = _state.get_steps(run_id, tenant_id=effective_tenant)
     step_dicts = [
         {
             "step": s.step,
@@ -211,7 +233,7 @@ def get_run(run_id: str) -> RunDetail:
         for s in steps
     ]
 
-    runs = _state.list_runs(limit=500)
+    runs = _state.list_runs(limit=500, tenant_id=effective_tenant)
     run_row = next((r for r in runs if r.run_id == run_id), None)
     lat = run_row.latency_ms if run_row else 0.0
     tok = run_row.tokens_total if run_row else 0
@@ -232,8 +254,22 @@ def get_run(run_id: str) -> RunDetail:
 
 
 @router.get("/runs/{run_id}/verdict", response_model=VerdictResponse)
-def get_verdict(run_id: str) -> VerdictResponse:
+def get_verdict(
+    run_id: str,
+    principal: SecurityPrincipal = Depends(require_scope(ApiScope.ANALYSIS_READ)),
+) -> VerdictResponse:
     """Return the cached analysis verdict for a run.  404 if not yet analyzed."""
+    db = _state.get_db()
+    effective_tenant = (
+        None
+        if (principal.has_scope(ApiScope.ALL) and principal.tenant_id == "default")
+        else principal.tenant_id
+    )
+    if effective_tenant is not None:
+        row = db.get_run(run_id)
+        if row and row.get("tenant_id") != effective_tenant:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+
     cached = _state.get_cached(run_id)
     if not cached or not cached.bundle:
         raise HTTPException(
@@ -247,11 +283,11 @@ def get_verdict(run_id: str) -> VerdictResponse:
 
     blast_radius_dict = bundle.blast_radius.model_dump() if bundle.blast_radius else None
     if not blast_radius_dict:
-        blast_radius_dict = _state.get_db().get_blast_radius(run_id)
+        blast_radius_dict = db.get_blast_radius(run_id, tenant_id=effective_tenant)
 
     remediation_dict = bundle.remediation_patch.model_dump() if bundle.remediation_patch else None
     if not remediation_dict:
-        remediation_dict = _state.get_db().get_remediation_patch(run_id)
+        remediation_dict = db.get_remediation_patch(run_id, tenant_id=effective_tenant)
 
     return VerdictResponse(
         run_id=run_id,
@@ -276,12 +312,24 @@ def trigger_analysis(
     response: Response,
     sync: bool = False,
     payload: AnalysisTriggerRequest | None = None,
+    principal: SecurityPrincipal = Depends(require_scope(ApiScope.ANALYSIS_WRITE)),
 ) -> AnalysisJobResponse:
     """
     Trigger analysis for a run.
     Default (async): Submits job to background worker pool and immediately returns 202 Accepted.
     Sync mode (?sync=true): Executes full pipeline synchronously and returns 200 OK.
     """
+    db = _state.get_db()
+    effective_tenant = (
+        None
+        if (principal.has_scope(ApiScope.ALL) and principal.tenant_id == "default")
+        else principal.tenant_id
+    )
+    if effective_tenant is not None:
+        row = db.get_run(run_id)
+        if row and row.get("tenant_id") != effective_tenant:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+
     if sync:
         _state._analysis_cache.pop(run_id, None)
         result = _state.run_full_analysis(run_id)
@@ -296,13 +344,12 @@ def trigger_analysis(
                 error=result.error or "Analysis failed",
             )
 
-        db = _state.get_db()
         blast_radius_dict = (
             result.bundle.blast_radius.model_dump() if result.bundle.blast_radius else None
         )
         if not blast_radius_dict:
             try:
-                blast_radius_dict = db.get_blast_radius(run_id)
+                blast_radius_dict = db.get_blast_radius(run_id, tenant_id=effective_tenant)
             except Exception:
                 pass
 
@@ -313,7 +360,7 @@ def trigger_analysis(
         )
         if not remediation_dict:
             try:
-                remediation_dict = db.get_remediation_patch(run_id)
+                remediation_dict = db.get_remediation_patch(run_id, tenant_id=effective_tenant)
             except Exception:
                 pass
 
@@ -343,7 +390,10 @@ def trigger_analysis(
 
 
 @router.get("/jobs/{job_id}", response_model=JobStatusResponse)
-def get_job_status(job_id: str) -> JobStatusResponse:
+def get_job_status(
+    job_id: str,
+    principal: SecurityPrincipal = Depends(require_scope(ApiScope.ANALYSIS_READ)),
+) -> JobStatusResponse:
     """Fetch status and analysis results of a background analysis job."""
     job = get_job_manager().get_job(job_id)
     if not job:
@@ -352,7 +402,11 @@ def get_job_status(job_id: str) -> JobStatusResponse:
 
 
 @router.get("/jobs", response_model=list[JobStatusResponse])
-def list_jobs(run_id: str | None = None, limit: int = 50) -> list[JobStatusResponse]:
+def list_jobs(
+    run_id: str | None = None,
+    limit: int = 50,
+    principal: SecurityPrincipal = Depends(require_scope(ApiScope.ANALYSIS_READ)),
+) -> list[JobStatusResponse]:
     """List recent background analysis jobs."""
     jobs = get_job_manager().list_jobs(run_id=run_id, limit=limit)
     return [JobStatusResponse(**j.model_dump()) for j in jobs]
@@ -362,6 +416,7 @@ def list_jobs(run_id: str | None = None, limit: int = 50) -> list[JobStatusRespo
 def get_metrics(
     request: Request,
     format: str | None = None,
+    principal: SecurityPrincipal = Depends(require_scope(ApiScope.METRICS_READ)),
 ) -> Response:
     """
     Aggregate per-agent latency and token metrics across all stored runs.
@@ -381,7 +436,12 @@ def get_metrics(
 
     data = _state.get_metrics_data()
     db = _state.get_db()
-    total_runs = len(db.list_runs(limit=10000))
+    effective_tenant = (
+        None
+        if (principal.has_scope(ApiScope.ALL) and principal.tenant_id == "default")
+        else principal.tenant_id
+    )
+    total_runs = len(db.list_runs(limit=10000, tenant_id=effective_tenant))
 
     agents = [
         AgentMetrics(
@@ -398,7 +458,9 @@ def get_metrics(
 
 
 @router.get("/metrics/prometheus")
-def get_prometheus_metrics() -> Response:
+def get_prometheus_metrics(
+    principal: SecurityPrincipal = Depends(require_scope(ApiScope.METRICS_READ)),
+) -> Response:
     """Dedicated Prometheus text scrape endpoint."""
     prom_text = generate_prometheus_metrics()
     return Response(content=prom_text, media_type="text/plain; version=0.0.4; charset=utf-8")
@@ -466,7 +528,9 @@ def get_root_prometheus_metrics(request: Request, format: str | None = None) -> 
 
 
 @router.get("/queue/status")
-def get_queue_status() -> dict[str, Any]:
+def get_queue_status(
+    principal: SecurityPrincipal = Depends(require_scope(ApiScope.METRICS_READ)),
+) -> dict[str, Any]:
     """Return runtime statistics, backpressure metrics, and WAL status of the ingestion queue."""
     from capture.queue import get_global_queue
 
@@ -479,6 +543,7 @@ def get_queue_status() -> dict[str, Any]:
 def _process_otlp_ingestion(
     payload: dict[str, Any],
     evaluate: bool = False,
+    principal: SecurityPrincipal | None = None,
 ) -> OTLPResponse:
     """Core logic to normalize and persist an OpenTelemetry / OpenInference trace payload."""
     # Backpressure check (Day 67)
@@ -518,8 +583,18 @@ def _process_otlp_ingestion(
     writer = StorageWriter(db)
     legacy_normalizer = Normalizer()
 
+    tenant_id = principal.tenant_id if principal else "default"
+    org_id = principal.org_id if principal else "default"
+
     saved_run_ids: list[str] = []
     for rt in run_traces:
+        if tenant_id != "default" or getattr(rt, "tenant_id", "default") == "default":
+            rt.tenant_id = tenant_id
+            rt.org_id = org_id
+            for s in rt.steps:
+                s.tenant_id = tenant_id
+                s.org_id = org_id
+
         norm_run = legacy_normalizer.normalize_run(rt)
         writer.write_run(norm_run, trace_json=rt.model_dump_json(indent=2))
         saved_run_ids.append(rt.run_id)
@@ -538,7 +613,7 @@ def _process_otlp_ingestion(
 
 
 # OTLP Router mounted at root level (/v1/traces and /traces)
-otlp_router = APIRouter(dependencies=[Depends(verify_api_key)])
+otlp_router = APIRouter(dependencies=[Depends(get_current_principal)])
 
 
 @otlp_router.post("/v1/traces", response_model=OTLPResponse)
@@ -546,9 +621,10 @@ otlp_router = APIRouter(dependencies=[Depends(verify_api_key)])
 def ingest_otlp_traces_root(
     payload: dict[str, Any] = Body(...),
     evaluate: bool = False,
+    principal: SecurityPrincipal = Depends(require_scope(ApiScope.TRACES_WRITE)),
 ) -> OTLPResponse:
     """Standard OpenTelemetry HTTP traces ingestion endpoint."""
-    return _process_otlp_ingestion(payload, evaluate=evaluate)
+    return _process_otlp_ingestion(payload, evaluate=evaluate, principal=principal)
 
 
 # Also register on the /api router for clients configured with /api prefix (/api/v1/traces)
@@ -557,6 +633,7 @@ def ingest_otlp_traces_root(
 def ingest_otlp_traces_api(
     payload: dict[str, Any] = Body(...),
     evaluate: bool = False,
+    principal: SecurityPrincipal = Depends(require_scope(ApiScope.TRACES_WRITE)),
 ) -> OTLPResponse:
     """Namespaced /api/v1/traces endpoint."""
-    return _process_otlp_ingestion(payload, evaluate=evaluate)
+    return _process_otlp_ingestion(payload, evaluate=evaluate, principal=principal)
