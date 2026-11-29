@@ -20,6 +20,13 @@ if str(_ROOT) not in sys.path:
 from nicegui import app, run, ui  # noqa: E402
 
 import dashboard.state as state  # noqa: E402
+from dashboard.auth import (  # noqa: E402
+    check_page_access,
+    get_current_user,
+    is_dashboard_auth_enabled,
+    render_login_page,
+    render_user_badge,
+)
 from dashboard.dag_renderer import DAGRenderer  # noqa: E402
 from dashboard.theme import (  # noqa: E402
     AMBER,
@@ -124,6 +131,10 @@ def header(pipeline_name: str = "research_report_pipeline"):
     </div>
     {banner_html}
     """)
+    try:
+        render_user_badge()
+    except Exception:
+        pass
 
 
 def nav_bar(active: str, run_id: str = ""):
@@ -159,6 +170,12 @@ def nav_bar(active: str, run_id: str = ""):
     ui.html(f'<div class="al-nav">{tabs_html}</div>')
 
 
+# ── Login Page ───────────────────────────────────────────────────────────────
+@ui.page("/login")
+def login_page():
+    render_login_page()
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Page 1 — Run Explorer  /
 # ─────────────────────────────────────────────────────────────────────────────
@@ -166,9 +183,16 @@ def nav_bar(active: str, run_id: str = ""):
 
 @ui.page("/")
 def runs_page():
+    user = check_page_access()
+    if user is None and is_dashboard_auth_enabled():
+        return
     inject_css()
     header()
     nav_bar("runs")
+
+    effective_tenant = (
+        None if (user and user.can_view_all_tenants) else (user.tenant_id if user else None)
+    )
 
     with ui.element("div").classes("al-content"):
         # ── Filter state ──────────────────────────────────────────────────────
@@ -348,7 +372,7 @@ def runs_page():
                         _run_row(r, COLS, stats_container, _render_stat_cards)
 
         # Initial render
-        initial_runs = state.list_runs(limit=50)
+        initial_runs = state.list_runs(limit=50, tenant_id=effective_tenant)
         _render_stat_cards(initial_runs)
         _render_table(initial_runs)
 
@@ -362,6 +386,7 @@ def runs_page():
                 date_from=date_from.value or None,
                 date_to=date_to.value or None,
                 sort_by=sort_key,
+                tenant_id=effective_tenant,
             )
             _render_stat_cards(runs)
             _render_table(runs)
@@ -372,7 +397,7 @@ def runs_page():
             date_from.set_value("")
             date_to.set_value("")
             sort_select.set_value("Newest first")
-            runs = state.list_runs(limit=50)
+            runs = state.list_runs(limit=50, tenant_id=effective_tenant)
             _render_stat_cards(runs)
             _render_table(runs)
 
@@ -626,10 +651,17 @@ def _inline_analyze_panel(
                     render_stat_cards_fn(refreshed_runs)
 
     with content_area:
-        ui.button("▶  Analyze this run", on_click=analyze).style(
-            f"background:{PURPLE}22;color:{PURPLE};border:1px solid {PURPLE}44;"
-            f"border-radius:7px;padding:7px 16px;font-size:13px;font-weight:600;"
-        )
+        user = get_current_user()
+        if user and not user.can_analyze:
+            ui.html(
+                f'<span style="font-size:12px;color:{TEXT_MUTED};font-style:italic;">'
+                f"Analysis not run (Viewer role: read-only access)</span>"
+            )
+        else:
+            ui.button("▶  Analyze this run", on_click=analyze).style(
+                f"background:{PURPLE}22;color:{PURPLE};border:1px solid {PURPLE}44;"
+                f"border-radius:7px;padding:7px 16px;font-size:13px;font-weight:600;"
+            )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -639,6 +671,9 @@ def _inline_analyze_panel(
 
 @ui.page("/run/{run_id}")
 def trace_page(run_id: str):
+    user = check_page_access()
+    if user is None and is_dashboard_auth_enabled():
+        return
     inject_css()
     header()
     nav_bar("timeline", run_id)
@@ -996,6 +1031,9 @@ def trace_page(run_id: str):
 
 @ui.page("/run/{run_id}/evidence")
 def evidence_page(run_id: str):
+    user = check_page_access()
+    if user is None and is_dashboard_auth_enabled():
+        return
     inject_css()
     header()
     nav_bar("evidence", run_id)
@@ -1224,6 +1262,9 @@ def evidence_page(run_id: str):
 
 @ui.page("/diff")
 def diff_page():
+    user = check_page_access()
+    if user is None and is_dashboard_auth_enabled():
+        return
     inject_css()
     header()
     nav_bar("diff")
@@ -1235,7 +1276,10 @@ def diff_page():
             f"Graph-aligned · Semantic similarity (all-MiniLM-L6-v2)</span></div>"
         )
 
-        runs = state.list_runs(limit=50)
+        effective_tenant = (
+            None if (user and user.can_view_all_tenants) else (user.tenant_id if user else None)
+        )
+        runs = state.list_runs(limit=50, tenant_id=effective_tenant)
         run_ids = [r.run_id for r in runs]
         if len(run_ids) < 2:
             ui.html(
@@ -1493,6 +1537,9 @@ def _fmt_ts(iso: str | None) -> str:
 
 @ui.page("/rules")
 def rules_page():
+    user = check_page_access()
+    if user is None and is_dashboard_auth_enabled():
+        return
     inject_css()
     header()
     nav_bar("rules")
@@ -1577,6 +1624,9 @@ def rules_page():
 
 @ui.page("/metrics")
 def metrics_page():
+    user = check_page_access()
+    if user is None and is_dashboard_auth_enabled():
+        return
     inject_css()
     header()
     nav_bar("metrics")
@@ -1838,6 +1888,9 @@ def metrics_page():
 
 @ui.page("/run/{run_id}/explain")
 def explain_page(run_id: str):
+    user = check_page_access()
+    if user is None and is_dashboard_auth_enabled():
+        return
     inject_css()
     header()
     nav_bar("explain", run_id)
@@ -2048,10 +2101,19 @@ def _render_explanation(bundle, analysis):
                         timeout=2000,
                     )
 
-                ui.button("📋 Copy Prompt Fix", on_click=copy_patch_fix).props("flat dense").style(
-                    f"background:{PURPLE}22;color:{PURPLE};border:1px solid {PURPLE}66;"
-                    "border-radius:6px;padding:4px 12px;font-size:12px;font-weight:600;"
-                )
+                user = get_current_user()
+                if user and not user.can_export_patches:
+                    ui.html(
+                        f'<span style="font-size:11px;color:{TEXT_MUTED};font-style:italic;">'
+                        f"Prompt fix export restricted (requires Analyst role)</span>"
+                    )
+                else:
+                    ui.button("📋 Copy Prompt Fix", on_click=copy_patch_fix).props(
+                        "flat dense"
+                    ).style(
+                        f"background:{PURPLE}22;color:{PURPLE};border:1px solid {PURPLE}66;"
+                        "border-radius:6px;padding:4px 12px;font-size:12px;font-weight:600;"
+                    )
 
     # ── Fired rules ───────────────────────────────────────────────────────────
     if bundle.rule_matches:
@@ -2100,6 +2162,7 @@ def mount_routes() -> None:
 
         from api.router import health_router
         from api.router import router as api_router
+        from dashboard.auth import auth_router
 
         _api_app = _FastAPI(
             title="AgentLens API",
@@ -2110,8 +2173,9 @@ def mount_routes() -> None:
         _api_app.include_router(api_router)
         app.mount("/api", _api_app)
 
-        # Include health_router directly on NiceGUI's FastAPI app so GET /health works
+        # Include health_router and auth_router directly on NiceGUI's FastAPI app
         app.include_router(health_router)
+        app.include_router(auth_router)
         _ROUTES_MOUNTED = True
     except Exception as _mount_err:
         print(f"[Warning] REST API mount failed: {_mount_err}")
