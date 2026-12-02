@@ -242,7 +242,8 @@ def check_5_fastapi_auth_endpoints() -> bool:
     cookie_val = resp_login.cookies[SESSION_COOKIE_NAME]
 
     # 2. Query /auth/me with cookie
-    resp_me = client.get("/auth/me", cookies={SESSION_COOKIE_NAME: cookie_val})
+    client.cookies.set(SESSION_COOKIE_NAME, cookie_val)
+    resp_me = client.get("/auth/me")
     if resp_me.status_code != 200:
         print(f"FAIL: /auth/me expected 200, got {resp_me.status_code}")
         return False

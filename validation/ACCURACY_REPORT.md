@@ -1,6 +1,6 @@
 # AgentLens Validation Accuracy Report (Day 35)
 
-**Generated At:** `2026-11-28T15:15:37.720185+00:00`  
+**Generated At:** `2026-11-29T19:22:48.470270+00:00`  
 **Ground-Truth Baseline:** `sample_data/labels.json` (20 frozen traces from Day 15)  
 **Pipeline Results:** `validation/results_day34.json` (Day 34 full pipeline run)  
 **Target Threshold:** `>= 15/20 (75.0%)`  

@@ -1,6 +1,6 @@
 # AgentLens Automated Regression Report (Day 43)
 
-**Generated At:** `2026-11-28T15:15:37.725764+00:00`  
+**Generated At:** `2026-11-29T19:22:48.474039+00:00`  
 **Overall CI Gate Status:** **`PASS (0 Regressions)`**  
 **Day 35 Baseline Accuracy:** `16/20 (80.0%)`  
 **Day 43 Post-Hardening Accuracy:** `16/20 (80.0%)` (Threshold `>= 75.0%`)  

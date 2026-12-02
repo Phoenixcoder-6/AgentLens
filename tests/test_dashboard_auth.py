@@ -216,10 +216,8 @@ def test_fastapi_auth_router_login_logout(auth_client: TestClient) -> None:
     token = resp.cookies[SESSION_COOKIE_NAME]
 
     # 2. Get profile with session cookie
-    resp_me = auth_client.get(
-        "/auth/me",
-        cookies={SESSION_COOKIE_NAME: token},
-    )
+    auth_client.cookies.set(SESSION_COOKIE_NAME, token)
+    resp_me = auth_client.get("/auth/me")
     assert resp_me.status_code == 200
     me = resp_me.json()
     assert me["username"] == "analyst"
