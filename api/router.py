@@ -586,6 +586,9 @@ def _process_otlp_ingestion(
     tenant_id = principal.tenant_id if principal else "default"
     org_id = principal.org_id if principal else "default"
 
+    from capture.pii_scrubber import PIIScrubber
+
+    scrubber = PIIScrubber()
     saved_run_ids: list[str] = []
     for rt in run_traces:
         if tenant_id != "default" or getattr(rt, "tenant_id", "default") == "default":
@@ -595,6 +598,7 @@ def _process_otlp_ingestion(
                 s.tenant_id = tenant_id
                 s.org_id = org_id
 
+        scrubber.scrub_trace(rt)
         norm_run = legacy_normalizer.normalize_run(rt)
         writer.write_run(norm_run, trace_json=rt.model_dump_json(indent=2))
         saved_run_ids.append(rt.run_id)

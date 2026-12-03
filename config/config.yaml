@@ -186,8 +186,11 @@ capture:
   high_watermark: 0.85                    # Queue capacity fraction before backpressure fires (Day 67)
   retention_days: 90                      # Delete traces older than N days via scripts/cleanup_old_traces.py
   pii_scrubbing:
-    enabled: false                       # Enable before running on user data (opt-in)
-    use_spacy_ner: true                   # Use spaCy en_core_web_sm NER when installed, fallback to regex
+    enabled: true                         # Secure-by-default enterprise PII & secret redaction (Day 74)
+    include_defaults: true                # Automatically load built-in enterprise secret & international PII rules
+    use_spacy_ner: false                  # Optional spaCy en_core_web_sm NER (off by default for sub-ms throughput)
+    allowlist: []                         # Regex patterns or literals that must NEVER be redacted
+    blocklist: []                         # Custom org-specific regex rules: [{name, regex, replacement}]
     patterns:
       email:
         regex: '[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+'
@@ -199,7 +202,7 @@ capture:
         regex: '\b\d{3}-\d{2}-\d{4}\b'
         replacement: "[REDACTED_SSN]"
       api_key:
-        regex: '\b(?:gsk_[a-zA-Z0-9]{16,}|sk-[a-zA-Z0-9_-]{16,})\b'
+        regex: '\b(?:gsk_[a-zA-Z0-9]{16,}|sk-(?:proj-|ant-|live-|test-)?[a-zA-Z0-9_-]{16,}|AIza[0-9A-Za-z\-_]{35}|xox[baprs]-[0-9A-Za-z-]{10,}|pk_(?:live|test)_[0-9a-zA-Z]{16,}|rk_(?:live|test)_[0-9a-zA-Z]{16,})\b'
         replacement: "[REDACTED_API_KEY]"
       credit_card:
         regex: '\b(?:\d{4}[-\s]?){3}\d{4}\b'
