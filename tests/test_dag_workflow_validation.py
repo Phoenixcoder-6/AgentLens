@@ -167,6 +167,7 @@ def test_skipped_parallel_branch_detected_via_topology() -> None:
         ev for ev in res.evidence if ev.rule_match and ev.rule_match.rule_id == "skipped_branch_v1"
     )
     assert branch_ev.agent == "financial_analyst"
+    assert branch_ev.rule_match is not None
     assert branch_ev.rule_match.category == FailureCategory.WORKFLOW
 
 
