@@ -85,6 +85,8 @@ arbiter:
     moderate_threshold: 1                  # |delta| >= 1 → MEDIUM severity (WARNING)
   workflow:
     required_agents: ["researcher", "writer", "verifier"]
+    max_iterations: 3                      # Maximum allowed reflection loop iteration_index (Day 75)
+    max_oscillations: 3                    # Maximum allowed A <-> B ping-pong oscillation cycles (Day 75)
   priorities:
     P1: "ground_truth_mismatch"            # expected_output present and output differs
     P2: "rule_match"                       # Deterministic rule fired

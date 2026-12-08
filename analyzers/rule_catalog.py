@@ -95,6 +95,27 @@ RULE_CATALOG: dict[str, RuleInfo] = {
         "description": "Agents executed in an unexpected order.",
         "source": "workflow_validator",
     },
+    "skipped_branch_v1": {
+        "name": "Skipped Parallel Branch",
+        "category": "workflow",
+        "version": "1.0.0",
+        "description": "An expected parallel DAG branch failed to execute or reach its join node.",
+        "source": "workflow_validator",
+    },
+    "cycle_bound_exceeded_v1": {
+        "name": "Reflection Cycle Bound Exceeded",
+        "category": "workflow",
+        "version": "1.0.0",
+        "description": "A reflection loop exceeded the configured max_iterations bound.",
+        "source": "workflow_validator",
+    },
+    "oscillating_cycle_v1": {
+        "name": "Oscillating Agent Cycle",
+        "category": "workflow",
+        "version": "1.0.0",
+        "description": "Two agents oscillated back and forth (A <-> B) without converging.",
+        "source": "workflow_validator",
+    },
     "information_loss_v1": {
         "name": "Information Loss",
         "category": "workflow",
