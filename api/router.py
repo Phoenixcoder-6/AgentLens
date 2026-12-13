@@ -537,15 +537,63 @@ def get_queue_status(
     return get_global_queue().stats()
 
 
-# ── OTLP Ingestion Handler (Day 60) ──────────────────────────────────────────
+# ── OTLP Ingestion Handler (Day 60 & Day 78 Span Stitching) ──────────────────
+
+
+def _persist_otlp_run_traces(
+    run_traces: list[Any],
+    *,
+    tenant_id: str = "default",
+    org_id: str = "default",
+    evaluate: bool = False,
+) -> list[str]:
+    """Scrub PII, normalize, and persist stitched OTLP RunTrace objects to storage."""
+    from capture.pii_scrubber import PIIScrubber
+    from normalizer.normalizer import Normalizer
+    from storage.writer import StorageWriter
+
+    db = _state.get_db()
+    writer = StorageWriter(db)
+    legacy_normalizer = Normalizer()
+    scrubber = PIIScrubber()
+
+    saved_run_ids: list[str] = []
+    for rt in run_traces:
+        if tenant_id != "default" or getattr(rt, "tenant_id", "default") == "default":
+            rt.tenant_id = tenant_id
+            rt.org_id = org_id
+            for s in rt.steps:
+                s.tenant_id = tenant_id
+                s.org_id = org_id
+            for sp in getattr(rt, "spans", None) or []:
+                sp.tenant_id = tenant_id
+                sp.org_id = org_id
+
+        scrubber.scrub_trace(rt)
+        norm_run = legacy_normalizer.normalize_run(rt)
+        writer.write_run(norm_run, trace_json=rt.model_dump_json(indent=2))
+        saved_run_ids.append(rt.run_id)
+
+        if evaluate:
+            try:
+                _state.run_full_analysis(rt.run_id)
+            except Exception:
+                pass
+
+    return saved_run_ids
 
 
 def _process_otlp_ingestion(
     payload: dict[str, Any],
     evaluate: bool = False,
     principal: SecurityPrincipal | None = None,
+    buffer: bool = False,
+    flush: bool = False,
 ) -> OTLPResponse:
-    """Core logic to normalize and persist an OpenTelemetry / OpenInference trace payload."""
+    """
+    Core logic to normalize, optionally buffer/stitch across partitioned batches (Day 78),
+    and persist an OpenTelemetry / OpenInference trace payload.
+    """
     # Backpressure check (Day 67)
     from capture.queue import get_global_queue
 
@@ -566,12 +614,75 @@ def _process_otlp_ingestion(
             detail="Invalid OTLP trace payload: missing resourceSpans or spans",
         )
 
-    from normalizer.normalizer import Normalizer
-    from normalizer.otlp_normalizer import OTLPNormalizer
-    from storage.writer import StorageWriter
+    from normalizer.otlp_normalizer import OTLPNormalizer, get_otlp_aggregator
 
+    tenant_id = principal.tenant_id if principal else "default"
+    org_id = principal.org_id if principal else "default"
+    aggregator = get_otlp_aggregator()
+
+    # Day 78: Partitioned / out-of-order span buffering mode
+    if buffer:
+        touched_ids = aggregator.add_payload(payload, tenant_id=tenant_id, org_id=org_id)
+        if not touched_ids:
+            raise HTTPException(
+                status_code=400,
+                detail="No valid spans found in OTLP payload",
+            )
+
+        ready_traces = aggregator.flush_expired()
+        if flush:
+            for tid in touched_ids:
+                stitched = aggregator.flush_trace(tid, tenant_id=tenant_id)
+                if stitched is not None:
+                    ready_traces.append(stitched)
+
+        saved_run_ids = (
+            _persist_otlp_run_traces(
+                ready_traces,
+                tenant_id=tenant_id,
+                org_id=org_id,
+                evaluate=evaluate,
+            )
+            if ready_traces
+            else []
+        )
+        return OTLPResponse(
+            partialSuccess={
+                "buffered": not flush,
+                "buffered_trace_ids": touched_ids if not flush else [],
+                "pending_traces": aggregator.pending_trace_count(),
+                "pending_spans": aggregator.pending_span_count(),
+            },
+            traces_ingested=len(saved_run_ids),
+            run_ids=saved_run_ids,
+        )
+
+    # Standard immediate mode: if any incoming traceId already has buffered spans, stitch them together
     normalizer = OTLPNormalizer()
-    run_traces = normalizer.normalize_otlp_payload(payload)
+    traces_by_id, _ = normalizer.extract_raw_spans_by_trace(payload)
+    if not traces_by_id:
+        raise HTTPException(
+            status_code=400,
+            detail="No valid traces could be reconstructed from OTLP payload",
+        )
+
+    has_buffered_overlap = any(
+        aggregator.has_trace(tid, tenant_id=tenant_id) for tid in traces_by_id
+    )
+    run_traces: list[Any] = []
+    if has_buffered_overlap:
+        touched = aggregator.add_payload(payload, tenant_id=tenant_id, org_id=org_id)
+        for tid in touched:
+            stitched = aggregator.flush_trace(tid, tenant_id=tenant_id)
+            if stitched is not None:
+                run_traces.append(stitched)
+    else:
+        run_traces = normalizer.normalize_otlp_payload(payload)
+
+    # Also flush any timed-out traces sitting in the aggregator
+    expired_traces = aggregator.flush_expired()
+    if expired_traces:
+        run_traces.extend(expired_traces)
 
     if not run_traces:
         raise HTTPException(
@@ -579,38 +690,50 @@ def _process_otlp_ingestion(
             detail="No valid traces could be reconstructed from OTLP payload",
         )
 
-    db = _state.get_db()
-    writer = StorageWriter(db)
-    legacy_normalizer = Normalizer()
-
-    tenant_id = principal.tenant_id if principal else "default"
-    org_id = principal.org_id if principal else "default"
-
-    from capture.pii_scrubber import PIIScrubber
-
-    scrubber = PIIScrubber()
-    saved_run_ids: list[str] = []
-    for rt in run_traces:
-        if tenant_id != "default" or getattr(rt, "tenant_id", "default") == "default":
-            rt.tenant_id = tenant_id
-            rt.org_id = org_id
-            for s in rt.steps:
-                s.tenant_id = tenant_id
-                s.org_id = org_id
-
-        scrubber.scrub_trace(rt)
-        norm_run = legacy_normalizer.normalize_run(rt)
-        writer.write_run(norm_run, trace_json=rt.model_dump_json(indent=2))
-        saved_run_ids.append(rt.run_id)
-
-        if evaluate:
-            try:
-                _state.run_full_analysis(rt.run_id)
-            except Exception:
-                pass
+    saved_run_ids = _persist_otlp_run_traces(
+        run_traces,
+        tenant_id=tenant_id,
+        org_id=org_id,
+        evaluate=evaluate,
+    )
 
     return OTLPResponse(
         partialSuccess={},
+        traces_ingested=len(saved_run_ids),
+        run_ids=saved_run_ids,
+    )
+
+
+def _flush_otlp_buffer(
+    trace_id: str | None = None,
+    evaluate: bool = False,
+    principal: SecurityPrincipal | None = None,
+) -> OTLPResponse:
+    """Explicitly stitch and persist in-flight buffered OTLP spans."""
+    from normalizer.otlp_normalizer import get_otlp_aggregator
+
+    tenant_id = principal.tenant_id if principal else "default"
+    org_id = principal.org_id if principal else "default"
+    aggregator = get_otlp_aggregator()
+
+    if trace_id:
+        stitched = aggregator.flush_trace(trace_id, tenant_id=tenant_id)
+        flushed = [stitched] if stitched is not None else []
+    else:
+        flushed = aggregator.flush_all(tenant_id=tenant_id)
+
+    saved_run_ids = (
+        _persist_otlp_run_traces(
+            flushed,
+            tenant_id=tenant_id,
+            org_id=org_id,
+            evaluate=evaluate,
+        )
+        if flushed
+        else []
+    )
+    return OTLPResponse(
+        partialSuccess={"pending_traces": aggregator.pending_trace_count()},
         traces_ingested=len(saved_run_ids),
         run_ids=saved_run_ids,
     )
@@ -625,10 +748,29 @@ otlp_router = APIRouter(dependencies=[Depends(get_current_principal)])
 def ingest_otlp_traces_root(
     payload: dict[str, Any] = Body(...),
     evaluate: bool = False,
+    buffer: bool = False,
+    flush: bool = False,
     principal: SecurityPrincipal = Depends(require_scope(ApiScope.TRACES_WRITE)),
 ) -> OTLPResponse:
     """Standard OpenTelemetry HTTP traces ingestion endpoint."""
-    return _process_otlp_ingestion(payload, evaluate=evaluate, principal=principal)
+    return _process_otlp_ingestion(
+        payload,
+        evaluate=evaluate,
+        principal=principal,
+        buffer=buffer,
+        flush=flush,
+    )
+
+
+@otlp_router.post("/v1/traces/flush", response_model=OTLPResponse)
+@otlp_router.post("/traces/flush", response_model=OTLPResponse)
+def flush_otlp_traces_root(
+    trace_id: str | None = None,
+    evaluate: bool = False,
+    principal: SecurityPrincipal = Depends(require_scope(ApiScope.TRACES_WRITE)),
+) -> OTLPResponse:
+    """Flush and stitch buffered in-flight OTLP traces into storage (Day 78)."""
+    return _flush_otlp_buffer(trace_id=trace_id, evaluate=evaluate, principal=principal)
 
 
 # Also register on the /api router for clients configured with /api prefix (/api/v1/traces)
@@ -637,7 +779,26 @@ def ingest_otlp_traces_root(
 def ingest_otlp_traces_api(
     payload: dict[str, Any] = Body(...),
     evaluate: bool = False,
+    buffer: bool = False,
+    flush: bool = False,
     principal: SecurityPrincipal = Depends(require_scope(ApiScope.TRACES_WRITE)),
 ) -> OTLPResponse:
     """Namespaced /api/v1/traces endpoint."""
-    return _process_otlp_ingestion(payload, evaluate=evaluate, principal=principal)
+    return _process_otlp_ingestion(
+        payload,
+        evaluate=evaluate,
+        principal=principal,
+        buffer=buffer,
+        flush=flush,
+    )
+
+
+@router.post("/v1/traces/flush", response_model=OTLPResponse)
+@router.post("/traces/flush", response_model=OTLPResponse)
+def flush_otlp_traces_api(
+    trace_id: str | None = None,
+    evaluate: bool = False,
+    principal: SecurityPrincipal = Depends(require_scope(ApiScope.TRACES_WRITE)),
+) -> OTLPResponse:
+    """Namespaced /api/v1/traces/flush endpoint for stitching buffered spans (Day 78)."""
+    return _flush_otlp_buffer(trace_id=trace_id, evaluate=evaluate, principal=principal)

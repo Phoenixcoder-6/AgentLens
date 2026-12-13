@@ -229,5 +229,12 @@ deployment:
     enabled: true                          # Enable Prometheus metric exposition
     path: "/metrics"                       # Default scrape target path
 
+# ─────────────────────────────────────────────
+# OTLP In-Flight Span Aggregator (Day 78)
+# ─────────────────────────────────────────────
+otlp:
+  buffer_timeout_sec: 2.0                  # Inactivity timeout before stitching buffered spans
+  max_buffered_traces: 1000                # Max concurrent in-flight traces in aggregator buffer
+
 
 
