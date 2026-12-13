@@ -14,17 +14,26 @@ analysis table is left empty here — it will be populated by future analyzers
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC
 from typing import Any
 
 from normalizer.normalizer import NormalizedRun, NormalizedStep
 from schema.models import SCHEMA_VERSION
+from storage.blob_store import (
+    BaseBlobStore,
+    is_blob_offloading_enabled,
+    offload_trace_json,
+)
 from storage.db import DatabaseManager
+
+logger = logging.getLogger("agentlens.storage.writer")
 
 
 class StorageWriter:
     """
-    Writes a NormalizedRun into the SQLite database.
+    Writes a NormalizedRun into the SQLite database, automatically offloading
+    giant step/span payloads (>64KB) into external blob storage (Day 79).
 
     Usage:
         db = DatabaseManager()
@@ -33,11 +42,18 @@ class StorageWriter:
         writer.write_run(normalized_run, trace_json=raw_json_string)
     """
 
-    def __init__(self, db: DatabaseManager | Any) -> None:
+    def __init__(
+        self,
+        db: DatabaseManager | Any,
+        blob_store: BaseBlobStore | None = None,
+        offload_threshold_bytes: int | None = None,
+    ) -> None:
         if hasattr(db, "db") and isinstance(db.db, DatabaseManager):
             self.db: DatabaseManager = db.db
         else:
             self.db = db
+        self._blob_store = blob_store
+        self._offload_threshold_bytes = offload_threshold_bytes
 
     def write_run(
         self,
@@ -47,6 +63,8 @@ class StorageWriter:
     ) -> None:
         """
         Write a complete NormalizedRun to the database in a single atomic transaction.
+        Payloads exceeding the blob threshold (default 64KB) are transparently offloaded
+        to `blob://...` references before persisting `trace_json`.
 
         Args:
             run:        The normalized run to persist.
@@ -57,6 +75,26 @@ class StorageWriter:
         status_str = run.status.value if hasattr(run.status, "value") else str(run.status)
         t_id = getattr(run, "tenant_id", "default") or "default"
         o_id = getattr(run, "org_id", "default") or "default"
+
+        persisted_trace_json = trace_json
+        if persisted_trace_json and (self._blob_store is not None or is_blob_offloading_enabled()):
+            try:
+                persisted_trace_json, offloaded_n = offload_trace_json(
+                    persisted_trace_json,
+                    run_id=run.run_id,
+                    tenant_id=t_id,
+                    blob_store=self._blob_store,
+                    threshold_bytes=self._offload_threshold_bytes,
+                )
+                if offloaded_n > 0:
+                    logger.debug(
+                        "Offloaded %d giant payload(s) for run '%s' (tenant='%s')",
+                        offloaded_n,
+                        run.run_id,
+                        t_id,
+                    )
+            except Exception as exc:
+                logger.warning("Blob offloading failed safely for run '%s': %s", run.run_id, exc)
 
         with self.db.connection() as conn:
             # 1. Insert the run row
@@ -69,7 +107,7 @@ class StorageWriter:
                 total_tokens=run.total_tokens,
                 schema_version=SCHEMA_VERSION,
                 trace_path=trace_path,
-                trace_json=trace_json,
+                trace_json=persisted_trace_json,
                 expected_output=run.expected_output,
                 conn=conn,
                 tenant_id=t_id,

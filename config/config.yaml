@@ -29,6 +29,14 @@ storage:
   schema_version: "1.0"                    # Stamped on every normalized record
   pool_size: 10                            # Thread-safe connection pool size (Day 49)
   busy_timeout_ms: 10000                   # SQLite lock contention busy timeout in ms (Day 49)
+  blob_storage:
+    enabled: true                          # Offload giant payloads (>64KB) to external blob store (Day 79)
+    backend: "local"                       # "local" | "s3" | "gcs"
+    local_dir: "data/blobs"                # Local blob directory when backend == "local"
+    bucket: ""                             # S3 or GCS bucket name when backend == "s3" | "gcs"
+    prefix: "agentlens-blobs"              # Object key prefix for cloud buckets
+    threshold_bytes: 65536                 # 64KB offload threshold
+    compress: true                         # Gzip compress offloaded blobs
 
 # ─────────────────────────────────────────────
 # Evidence Extraction

@@ -546,8 +546,17 @@ class DatabaseManager:
             with self.connection() as c:
                 _exec(c)
 
-    def get_run(self, run_id: str, tenant_id: str | None = None) -> dict[str, Any] | None:
-        """Fetch a run row by run_id, optionally scoped by tenant_id. Returns None if not found."""
+    def get_run(
+        self,
+        run_id: str,
+        tenant_id: str | None = None,
+        hydrate_blobs: bool = False,
+        blob_store: Any = None,
+    ) -> dict[str, Any] | None:
+        """
+        Fetch a run row by run_id, optionally scoped by tenant_id. Returns None if not found.
+        When `hydrate_blobs=True`, transparently resolves any `blob://...` references in `trace_json`.
+        """
         with self.connection() as conn:
             if tenant_id is not None:
                 row = conn.execute(
@@ -556,7 +565,17 @@ class DatabaseManager:
                 ).fetchone()
             else:
                 row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-        return dict(row) if row else None
+        if not row:
+            return None
+        result = dict(row)
+        if hydrate_blobs and result.get("trace_json"):
+            from storage.blob_store import hydrate_trace_json
+
+            result["trace_json"] = hydrate_trace_json(
+                str(result["trace_json"]),
+                blob_store=blob_store,
+            )
+        return result
 
     def list_runs(
         self,
