@@ -477,8 +477,9 @@ class CausalGraphEngine:
             node_id = f"step_{s.step}"
             ref_to_node_id[str(s.step)] = node_id
             ref_to_node_id[node_id] = node_id
-            if getattr(s, "step_id", None):
-                ref_to_node_id[str(s.step_id)] = node_id
+            step_id_val = getattr(s, "step_id", None)
+            if step_id_val:
+                ref_to_node_id[str(step_id_val)] = node_id
             node = CausalNode(
                 node_id=node_id,
                 name=s.agent,
