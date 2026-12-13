@@ -479,6 +479,10 @@ class BlastRadiusReport(BaseModel):
         default="default",
         description="Pricing model or preset used to calculate financial impact",
     )
+    model_cost_breakdown: dict[str, float] = Field(
+        default_factory=dict,
+        description="Per-model USD financial waste breakdown for heterogeneous workflows (Day 77)",
+    )
     summary: str = Field(
         default="",
         description="Human-readable summary of the computational and financial impact",
