@@ -213,13 +213,16 @@ Continuous regression testing, linting, and type-checking are enforced on every 
 ```python
 import agentlens
 
+
 @agentlens.trace_agent(role="researcher")
 def research(topic: str) -> dict:
     return {"findings": f"Verified notes on {topic} [1]", "source_count": 1}
 
+
 @agentlens.trace_agent(role="writer")
 def write(findings: dict) -> dict:
     return {"report": f"Summary: {findings['findings']}", "source_count": 1}
+
 
 with agentlens.trace_run("my_pipeline") as run:
     write(research("Multi-Agent Causality"))
@@ -231,7 +234,9 @@ import agentlens
 
 # 1. Build causal fault tree & compute heterogeneous model blast radius
 graph = agentlens.CausalGraphEngine().build_graph(run_trace, analysis_bundle=bundle)
-blast = agentlens.BlastRadiusCalculator().calculate(run_trace, causal_graph=graph, analysis_bundle=bundle)
+blast = agentlens.BlastRadiusCalculator().calculate(
+    run_trace, causal_graph=graph, analysis_bundle=bundle
+)
 print(f"Wasted Cost: ${blast.wasted_cost_usd:.4f} | Breakdown: {blast.model_cost_breakdown}")
 
 # 2. Generate AST-aware XML/JSON/Markdown prompt remediation patch (with dedup & conflict checks)
