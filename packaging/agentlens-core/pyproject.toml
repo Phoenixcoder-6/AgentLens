@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentlens-core"
-version = "2.0.0"
+version = "2.1.0"
 description = "Ultra-lightweight AgentLens Thin-Client Tracing SDK (zero server/dashboard dependencies)"
 requires-python = ">=3.11"
 license = { text = "MIT" }

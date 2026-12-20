@@ -9,7 +9,7 @@ from setuptools import find_packages, setup
 
 setup(
     name="agentlens",
-    version="2.0.0",
+    version="2.1.0",
     description="Multi-Agent Failure Attribution, Trace Diffing & Explainability Platform",
     author="Anks",
     python_requires=">=3.11",

@@ -195,7 +195,7 @@ print(json.dumps({
     assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
     payload = json.loads(proc.stdout.strip().splitlines()[-1])
 
-    assert payload["version"] == "2.0.0"
+    assert payload["version"] == "2.1.0"
     assert payload["has_trace_agent"] is True
     assert payload["has_trace_run"] is True
     assert payload["loaded_forbidden"] == []
