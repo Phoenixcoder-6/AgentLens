@@ -53,7 +53,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install -e ".[dev]"
+          pip install -e ".[dev,server,langchain]"
 
       - name: Run tests with coverage gate (>= 75%)
         run: |
@@ -85,7 +85,7 @@ jobs:
           cache: pip
 
       - name: Install dependencies
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,server,langchain]"
 
       - name: Run Day 34 labeled set pipeline (20 frozen traces)
         run: python scripts/run_day34_validation.py

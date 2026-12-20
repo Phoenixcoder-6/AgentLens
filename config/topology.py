@@ -9,6 +9,7 @@ and `receives_from` handoff edges in `config/config.yaml` (`pipeline.agents`).
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,11 +31,18 @@ _DEFAULT_IDS = ["researcher", "writer", "verifier"]
 
 @dataclass(frozen=True)
 class AgentNodeSpec:
-    """Topology specification for a single agent node."""
+    """Topology specification for a single agent node (linear or multi-parent DAG)."""
 
     id: str
     role: str
     receives_from: str | None = None
+    parents: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.parents and self.receives_from:
+            object.__setattr__(self, "parents", (self.receives_from,))
+        elif self.parents and self.receives_from is None:
+            object.__setattr__(self, "receives_from", self.parents[0])
 
 
 class PipelineTopology:
@@ -60,14 +68,23 @@ class PipelineTopology:
                 continue
             agent_id = str(item["id"])
             role = str(item.get("role") or self._infer_role(idx, len(raw_agents)))
-            receives_from = item.get("receives_from")
-            if receives_from is None and idx > 0 and parsed:
-                receives_from = parsed[-1].id
+            raw_parents = item.get("receives_from")
+            parents: tuple[str, ...]
+            if isinstance(raw_parents, (list, tuple)):
+                parents = tuple(str(p) for p in raw_parents if p)
+            elif raw_parents is None and idx > 0 and parsed:
+                parents = (parsed[-1].id,)
+            elif raw_parents:
+                parents = (str(raw_parents),)
+            else:
+                parents = ()
+
             parsed.append(
                 AgentNodeSpec(
                     id=agent_id,
                     role=role,
-                    receives_from=str(receives_from) if receives_from else None,
+                    receives_from=parents[0] if parents else None,
+                    parents=parents,
                 )
             )
 
@@ -185,20 +202,73 @@ class PipelineTopology:
     def handoff_edges(self) -> list[tuple[str, str]]:
         """
         Return ordered `(from_agent_id, to_agent_id)` handoff pairs.
-        Uses `receives_from` when topology nodes are custom, or sequential pairs from
-        `required_agent_order()`.
+        Supports multi-parent DAG edges when `receives_from` is a list of parents.
         """
         req = self.required_agent_order()
         topo_ids = [node.id for node in self.nodes]
         if req == topo_ids:
             edges: list[tuple[str, str]] = []
             for node in self.nodes:
-                if node.receives_from:
-                    edges.append((node.receives_from, node.id))
+                for parent in node.parents:
+                    edges.append((parent, node.id))
             if edges:
                 return edges
 
         return [(req[i], req[i + 1]) for i in range(len(req) - 1)]
+
+    def is_dag(self) -> bool:
+        """Return True if the topology contains a parallel fork (out-degree > 1) or join (in-degree > 1)."""
+        out_deg: dict[str, int] = {}
+        for u, _v in self.handoff_edges():
+            out_deg[u] = out_deg.get(u, 0) + 1
+            if out_deg[u] > 1:
+                return True
+        return any(len(node.parents) > 1 for node in self.nodes)
+
+    def topological_layers(self) -> list[list[str]]:
+        """
+        Compute topological execution layers using Kahn's algorithm.
+        Each layer contains nodes whose upstream dependencies are satisfied by prior layers
+        (i.e. nodes in the same layer may execute in parallel in any relative order).
+        Raises ValueError if the static topology graph contains a cycle.
+        """
+        node_ids = [node.id for node in self.nodes]
+        node_set = set(node_ids)
+        adj: dict[str, list[str]] = {nid: [] for nid in node_ids}
+        in_degree: dict[str, int] = {nid: 0 for nid in node_ids}
+
+        for u, v in self.handoff_edges():
+            if u in node_set and v in node_set:
+                adj[u].append(v)
+                in_degree[v] += 1
+
+        queue: deque[str] = deque(nid for nid in node_ids if in_degree[nid] == 0)
+        layers: list[list[str]] = []
+        visited = 0
+
+        while queue:
+            layer_size = len(queue)
+            layer: list[str] = []
+            for _ in range(layer_size):
+                curr = queue.popleft()
+                layer.append(curr)
+                visited += 1
+                for nxt in adj[curr]:
+                    in_degree[nxt] -= 1
+                    if in_degree[nxt] == 0:
+                        queue.append(nxt)
+            layers.append(layer)
+
+        if visited != len(node_ids):
+            raise ValueError(
+                "Static pipeline topology contains a cycle and cannot be topologically sorted."
+            )
+
+        return layers
+
+    def topological_order(self) -> list[str]:
+        """Return a valid Kahn topological ordering of all topology nodes."""
+        return [nid for layer in self.topological_layers() for nid in layer]
 
 
 def get_topology(

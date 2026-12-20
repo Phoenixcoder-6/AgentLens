@@ -29,6 +29,14 @@ storage:
   schema_version: "1.0"                    # Stamped on every normalized record
   pool_size: 10                            # Thread-safe connection pool size (Day 49)
   busy_timeout_ms: 10000                   # SQLite lock contention busy timeout in ms (Day 49)
+  blob_storage:
+    enabled: true                          # Offload giant payloads (>64KB) to external blob store (Day 79)
+    backend: "local"                       # "local" | "s3" | "gcs"
+    local_dir: "data/blobs"                # Local blob directory when backend == "local"
+    bucket: ""                             # S3 or GCS bucket name when backend == "s3" | "gcs"
+    prefix: "agentlens-blobs"              # Object key prefix for cloud buckets
+    threshold_bytes: 65536                 # 64KB offload threshold
+    compress: true                         # Gzip compress offloaded blobs
 
 # ─────────────────────────────────────────────
 # Evidence Extraction
@@ -85,6 +93,8 @@ arbiter:
     moderate_threshold: 1                  # |delta| >= 1 → MEDIUM severity (WARNING)
   workflow:
     required_agents: ["researcher", "writer", "verifier"]
+    max_iterations: 3                      # Maximum allowed reflection loop iteration_index (Day 75)
+    max_oscillations: 3                    # Maximum allowed A <-> B ping-pong oscillation cycles (Day 75)
   priorities:
     P1: "ground_truth_mismatch"            # expected_output present and output differs
     P2: "rule_match"                       # Deterministic rule fired
@@ -180,10 +190,17 @@ capture:
   queue_max_size: 5000                    # Maximum bounded capacity for in-memory ring buffer
   batch_flush_interval_sec: 0.1          # Maximum interval (100ms) before flushing queued traces
   batch_flush_size: 50                    # Flush immediately when queue reaches N items
+  wal_enabled: true                       # Crash-proof disk Write-Ahead Logging (Day 67)
+  spool_dir: "data/spool"                 # Spool directory for WAL and overflow journals (Day 67)
+  overflow_spill_enabled: true            # Spill excess traces to disk on queue saturation (Day 67)
+  high_watermark: 0.85                    # Queue capacity fraction before backpressure fires (Day 67)
   retention_days: 90                      # Delete traces older than N days via scripts/cleanup_old_traces.py
   pii_scrubbing:
-    enabled: false                       # Enable before running on user data (opt-in)
-    use_spacy_ner: true                   # Use spaCy en_core_web_sm NER when installed, fallback to regex
+    enabled: true                         # Secure-by-default enterprise PII & secret redaction (Day 74)
+    include_defaults: true                # Automatically load built-in enterprise secret & international PII rules
+    use_spacy_ner: false                  # Optional spaCy en_core_web_sm NER (off by default for sub-ms throughput)
+    allowlist: []                         # Regex patterns or literals that must NEVER be redacted
+    blocklist: []                         # Custom org-specific regex rules: [{name, regex, replacement}]
     patterns:
       email:
         regex: '[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+'
@@ -195,9 +212,37 @@ capture:
         regex: '\b\d{3}-\d{2}-\d{4}\b'
         replacement: "[REDACTED_SSN]"
       api_key:
-        regex: '\b(?:gsk_[a-zA-Z0-9]{16,}|sk-[a-zA-Z0-9_-]{16,})\b'
+        regex: '\b(?:gsk_[a-zA-Z0-9]{16,}|sk-(?:proj-|ant-|live-|test-)?[a-zA-Z0-9_-]{16,}|AIza[0-9A-Za-z\-_]{35}|xox[baprs]-[0-9A-Za-z-]{10,}|pk_(?:live|test)_[0-9a-zA-Z]{16,}|rk_(?:live|test)_[0-9a-zA-Z]{16,})\b'
         replacement: "[REDACTED_API_KEY]"
       credit_card:
         regex: '\b(?:\d{4}[-\s]?){3}\d{4}\b'
         replacement: "[REDACTED_CREDIT_CARD]"
+
+# ─────────────────────────────────────────────
+# Analysis Worker Pool (Day 69)
+# ─────────────────────────────────────────────
+analysis_worker:
+  enabled: true                           # Enable background worker pool for analysis jobs
+  max_workers: 4                          # Number of concurrent analysis threads
+  job_ttl_hours: 24                       # Job result retention in memory
+  webhook_timeout_sec: 5.0                # Webhook dispatch timeout in seconds
+
+# ─────────────────────────────────────────────
+# Production SRE & Deployment Guards (Day 70)
+# ─────────────────────────────────────────────
+deployment:
+  environment: "development"               # "development" | "staging" | "production"
+  auto_seed: false                         # Safe default: disabled in production
+  prometheus:
+    enabled: true                          # Enable Prometheus metric exposition
+    path: "/metrics"                       # Default scrape target path
+
+# ─────────────────────────────────────────────
+# OTLP In-Flight Span Aggregator (Day 78)
+# ─────────────────────────────────────────────
+otlp:
+  buffer_timeout_sec: 2.0                  # Inactivity timeout before stitching buffered spans
+  max_buffered_traces: 1000                # Max concurrent in-flight traces in aggregator buffer
+
+
 

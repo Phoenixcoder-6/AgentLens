@@ -95,6 +95,7 @@ class CausalNode(BaseModel):
     tokens_prompt: int = Field(default=0, description="Prompt tokens consumed by this node")
     tokens_completion: int = Field(default=0, description="Completion tokens consumed by this node")
     tokens_total: int = Field(default=0, description="Total tokens consumed by this node")
+    model: str = Field(default="", description="LLM model identifier used by this node (Day 77)")
 
 
 class CausalChain(BaseModel):
@@ -383,6 +384,22 @@ class CausalGraphEngine:
     # Graph Construction Helpers
     # ─────────────────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _extract_span_model(span: TraceSpan) -> str:
+        """Extract LLM model identifier from OpenInference / GenAI span attributes."""
+        attrs = getattr(span, "attributes", None) or {}
+        for key in (
+            "llm.model_name",
+            "gen_ai.request.model",
+            "gen_ai.response.model",
+            "model_name",
+            "model",
+        ):
+            val = attrs.get(key)
+            if val:
+                return str(val).strip()
+        return ""
+
     def _build_nodes_from_spans(
         self, trace: RunTrace
     ) -> tuple[dict[str, CausalNode], list[list[str]], dict[str, list[str]], dict[str, list[str]]]:
@@ -403,15 +420,29 @@ class CausalGraphEngine:
                 tokens_prompt=span.tokens.prompt if span.tokens else 0,
                 tokens_completion=span.tokens.completion if span.tokens else 0,
                 tokens_total=span.tokens.total if span.tokens else 0,
+                model=self._extract_span_model(span),
             )
             nodes[span.span_id] = node
 
-        # Build edges: parent-child invocation / containment edges
+        # Build edges: parent-child invocation / containment edges (supports multi-parent joins)
         for span in trace.spans:
-            if span.parent_span_id and span.parent_span_id in nodes:
-                edges.append([span.parent_span_id, span.span_id])
-                adj[span.parent_span_id].append(span.span_id)
-                rev_adj[span.span_id].append(span.parent_span_id)
+            parent_ids: list[str] = []
+            if span.parent_span_id:
+                parent_ids.extend(
+                    p.strip() for p in str(span.parent_span_id).split(",") if p.strip()
+                )
+            extra_parents = (getattr(span, "attributes", None) or {}).get("parent_span_ids")
+            if isinstance(extra_parents, (list, tuple)):
+                for ep in extra_parents:
+                    ep_s = str(ep).strip()
+                    if ep_s and ep_s not in parent_ids:
+                        parent_ids.append(ep_s)
+
+            for pid in parent_ids:
+                if pid in nodes and [pid, span.span_id] not in edges:
+                    edges.append([pid, span.span_id])
+                    adj[pid].append(span.span_id)
+                    rev_adj[span.span_id].append(pid)
 
         # Cyclic reflection edges for iterative loops (iteration_index k -> k+1)
         spans_by_name: dict[str, list[TraceSpan]] = defaultdict(list)
@@ -434,15 +465,21 @@ class CausalGraphEngine:
     def _build_nodes_from_steps(
         self, trace: RunTrace
     ) -> tuple[dict[str, CausalNode], list[list[str]], dict[str, list[str]], dict[str, list[str]]]:
-        """Convert linear AgentStep sequence into CausalNodes and directed edges."""
+        """Convert AgentStep sequence or parallel DAG into CausalNodes and directed edges."""
         nodes: dict[str, CausalNode] = {}
         edges: list[list[str]] = []
         adj: dict[str, list[str]] = defaultdict(list)
         rev_adj: dict[str, list[str]] = defaultdict(list)
 
         sorted_steps = sorted(trace.steps, key=lambda s: s.step)
+        ref_to_node_id: dict[str, str] = {}
         for s in sorted_steps:
             node_id = f"step_{s.step}"
+            ref_to_node_id[str(s.step)] = node_id
+            ref_to_node_id[node_id] = node_id
+            step_id_val = getattr(s, "step_id", None)
+            if step_id_val:
+                ref_to_node_id[str(step_id_val)] = node_id
             node = CausalNode(
                 node_id=node_id,
                 name=s.agent,
@@ -452,16 +489,45 @@ class CausalGraphEngine:
                 tokens_prompt=s.tokens.prompt if s.tokens else 0,
                 tokens_completion=s.tokens.completion if s.tokens else 0,
                 tokens_total=s.tokens.total if s.tokens else 0,
+                model=s.model or "",
             )
             nodes[node_id] = node
 
-        # Sequential execution edges
-        for i in range(len(sorted_steps) - 1):
-            u_id = f"step_{sorted_steps[i].step}"
-            v_id = f"step_{sorted_steps[i + 1].step}"
-            edges.append([u_id, v_id])
-            adj[u_id].append(v_id)
-            rev_adj[v_id].append(u_id)
+        # Detect whether steps encode a parallel fork/join DAG via parent_step references
+        parent_counts: dict[str, int] = defaultdict(int)
+        has_dag_parents = False
+        parsed_parents: dict[str, list[str]] = {}
+        for idx, s in enumerate(sorted_steps):
+            v_id = f"step_{s.step}"
+            raw_p = str(s.parent_step).strip() if s.parent_step is not None else ""
+            refs = [r.strip() for r in raw_p.split(",") if r.strip()] if raw_p else []
+            resolved = [ref_to_node_id[r] for r in refs if r in ref_to_node_id]
+            parsed_parents[v_id] = resolved
+            if len(resolved) > 1:
+                has_dag_parents = True
+            for pid in resolved:
+                parent_counts[pid] += 1
+                if parent_counts[pid] > 1:
+                    has_dag_parents = True
+                if idx > 0 and pid != f"step_{sorted_steps[idx - 1].step}":
+                    has_dag_parents = True
+
+        # Build directed edges from explicit parent_step references (or linear fallback)
+        for idx, s in enumerate(sorted_steps):
+            v_id = f"step_{s.step}"
+            resolved = parsed_parents.get(v_id, [])
+            if resolved:
+                for u_id in resolved:
+                    if [u_id, v_id] not in edges:
+                        edges.append([u_id, v_id])
+                        adj[u_id].append(v_id)
+                        rev_adj[v_id].append(u_id)
+            elif not has_dag_parents and idx > 0:
+                u_id = f"step_{sorted_steps[idx - 1].step}"
+                if [u_id, v_id] not in edges:
+                    edges.append([u_id, v_id])
+                    adj[u_id].append(v_id)
+                    rev_adj[v_id].append(u_id)
 
         return nodes, edges, adj, rev_adj
 

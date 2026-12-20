@@ -7,9 +7,11 @@ Day 62: Deterministic causal graph modeling and fault propagation.
 from __future__ import annotations
 
 from .blast_radius import (
+    MODEL_PRICING_REGISTRY,
     BlastRadiusCalculator,
     BlastRadiusReport,
     TokenPricing,
+    compute_reachable_downstream,
 )
 from .fault_tree import (
     CausalChain,
@@ -28,4 +30,6 @@ __all__ = [
     "BlastRadiusCalculator",
     "BlastRadiusReport",
     "TokenPricing",
+    "MODEL_PRICING_REGISTRY",
+    "compute_reachable_downstream",
 ]

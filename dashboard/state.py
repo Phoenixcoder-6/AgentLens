@@ -151,14 +151,15 @@ def list_runs(
     date_from: str | None = None,
     date_to: str | None = None,
     sort_by: str = "date",  # "date" | "priority" | "latency"
+    tenant_id: str | None = None,
 ) -> list[RunRow]:
     db = get_db()
-    rows = db.list_runs(limit=limit)
+    rows = db.list_runs(limit=limit, tenant_id=tenant_id)
     result: list[RunRow] = []
 
     for r in rows:
         run_id = r["run_id"]
-        steps = db.get_steps_for_run(run_id)
+        steps = db.get_steps_for_run(run_id, tenant_id=tenant_id)
 
         # Agent filter: skip run if no step matches the requested agent
         if agent_filter and agent_filter != "All agents":
@@ -169,7 +170,7 @@ def list_runs(
         tokens = sum(s.get("tokens_total", 0) or 0 for s in steps)
         lat = sum(s.get("latency_ms", 0) or 0 for s in steps)
 
-        full = db.get_run(run_id)
+        full = db.get_run(run_id, tenant_id=tenant_id)
         topic = _extract_topic(full.get("trace_json", "") if full else "")
 
         # Date filters (timestamps are "YYYY-MM-DDTHH:MM:SS…")
@@ -216,7 +217,7 @@ def list_runs(
     return result
 
 
-def get_steps(run_id: str) -> list[StepRow]:
+def get_steps(run_id: str, tenant_id: str | None = None) -> list[StepRow]:
     db = get_db()
     return [
         StepRow(
@@ -228,7 +229,7 @@ def get_steps(run_id: str) -> list[StepRow]:
             tokens_completion=r.get("tokens_completion", 0) or 0,
             tokens_total=r.get("tokens_total", 0) or 0,
         )
-        for r in db.get_steps_for_run(run_id)
+        for r in db.get_steps_for_run(run_id, tenant_id=tenant_id)
     ]
 
 

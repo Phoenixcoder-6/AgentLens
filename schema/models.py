@@ -221,6 +221,12 @@ class AgentStep(BaseModel):
     step: int = Field(description="Sequential step number within the run (1-indexed)")
     agent: str = Field(description="Agent name, e.g. 'researcher', 'writer', 'verifier'")
     node_type: NodeType = Field(default=NodeType.LLM)
+    tenant_id: str = Field(
+        default="default", description="Tenant identifier for multi-tenant isolation"
+    )
+    org_id: str = Field(
+        default="default", description="Organization identifier for multi-tenant grouping"
+    )
 
     # Input / output
     input: str = Field(default="", description="Raw input passed to this agent")
@@ -295,6 +301,12 @@ class RunTrace(BaseModel):
         description="Unique run identifier, e.g. 'run_8f21ac'",
     )
     workflow: str = Field(description="Workflow name, e.g. 'research_report_pipeline'")
+    tenant_id: str = Field(
+        default="default", description="Tenant identifier for multi-tenant isolation"
+    )
+    org_id: str = Field(
+        default="default", description="Organization identifier for multi-tenant grouping"
+    )
     timestamp: datetime = Field(
         default_factory=lambda: datetime.now(UTC), description="When this run started"
     )
@@ -467,6 +479,10 @@ class BlastRadiusReport(BaseModel):
         default="default",
         description="Pricing model or preset used to calculate financial impact",
     )
+    model_cost_breakdown: dict[str, float] = Field(
+        default_factory=dict,
+        description="Per-model USD financial waste breakdown for heterogeneous workflows (Day 77)",
+    )
     summary: str = Field(
         default="",
         description="Human-readable summary of the computational and financial impact",
@@ -555,6 +571,23 @@ class RemediationPatch(BaseModel):
         default=False,
         description="Whether this remediation patch has been applied to configuration",
     )
+    # Day 80 — Structured XML/JSON/Markdown AST-aware remediation metadata
+    prompt_format: str = Field(
+        default="plain",
+        description="Detected prompt syntax format ('xml', 'json', 'markdown', or 'plain')",
+    )
+    injection_target: str | None = Field(
+        default=None,
+        description="Contextual AST target where the constraint was injected (e.g. '<constraints>', '## Constraints', '$.constraints')",
+    )
+    duplicate_suppressed: bool = Field(
+        default=False,
+        description="True when an equivalent constraint was already present and duplicate injection was suppressed",
+    )
+    conflict_warnings: list[str] = Field(
+        default_factory=list,
+        description="Warnings raised when the recommended constraint contradicts existing prompt instructions",
+    )
 
     def format_diff(self) -> str:
         """Return formatted unified diff string."""
@@ -563,14 +596,24 @@ class RemediationPatch(BaseModel):
     def format_summary(self) -> str:
         """Return human-readable summary of the remediation patch."""
         rule_str = f" | Rule: {self.rule_id}" if self.rule_id else ""
-        return (
-            f"Remediation Patch (Agent: {self.agent}{rule_str}):\n"
-            f"  - Constraint Type  : {self.constraint_type}\n"
-            f"  - Target Prompt    : {self.target_prompt_type.upper()}\n"
-            f"  - Confidence       : {self.confidence:.0%}\n"
-            f"  - Regression Risk  : {self.regression_risk:.0%}\n"
-            f"  - Recommended Fix  :\n    {self.recommended_constraint}"
-        )
+        lines = [
+            f"Remediation Patch (Agent: {self.agent}{rule_str}):",
+            f"  - Constraint Type  : {self.constraint_type}",
+            f"  - Target Prompt    : {self.target_prompt_type.upper()}",
+            f"  - Prompt Format    : {self.prompt_format.upper()}",
+            f"  - Confidence       : {self.confidence:.0%}",
+            f"  - Regression Risk  : {self.regression_risk:.0%}",
+        ]
+        if self.injection_target:
+            lines.append(f"  - Injection Target : {self.injection_target}")
+        if self.duplicate_suppressed:
+            lines.append("  - Duplicate Status : SUPPRESSED (constraint already present)")
+        if self.conflict_warnings:
+            lines.append(f"  - Conflict Warnings: {len(self.conflict_warnings)} detected")
+            for warn in self.conflict_warnings:
+                lines.append(f"      * {warn}")
+        lines.append(f"  - Recommended Fix  :\n    {self.recommended_constraint}")
+        return "\n".join(lines)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -594,6 +637,12 @@ class AnalysisBundle(BaseModel):
 
     schema_version: str = Field(default=SCHEMA_VERSION)
     run_id: str = Field(description="Links this bundle to its RunTrace")
+    tenant_id: str = Field(
+        default="default", description="Tenant identifier for multi-tenant isolation"
+    )
+    org_id: str = Field(
+        default="default", description="Organization identifier for multi-tenant grouping"
+    )
 
     # Arbiter verdict
     primary_cause: FailureCategory = Field(description="The single most likely failure category")

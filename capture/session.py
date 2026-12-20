@@ -240,6 +240,9 @@ class CaptureSession(metaclass=_CaptureSessionMeta):
                 trace_json=trace_json,
                 trace_path=trace.trace_path,
             )
+        except ImportError:
+            # Thin-client mode (agentlens-core) without local storage/normalizer installed
+            return
         except Exception as exc:
             # Storage failure must never crash the pipeline
             print(f"[CaptureSession] Warning: storage write failed: {exc}")

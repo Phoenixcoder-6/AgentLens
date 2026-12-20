@@ -72,21 +72,23 @@ class SQLiteStorageAdapter(BaseStorageAdapter):
         """
         self.writer.write_run(run=run, trace_json=trace_json, trace_path=trace_path)
 
-    def get_run(self, run_id: str) -> dict[str, Any] | None:
-        """Fetch a single run by run_id."""
-        return self.db.get_run(run_id)
+    def get_run(self, run_id: str, tenant_id: str | None = None) -> dict[str, Any] | None:
+        """Fetch a single run by run_id, optionally scoped by tenant_id."""
+        return self.db.get_run(run_id, tenant_id=tenant_id)
 
     def list_runs(
         self,
         limit: int = 50,
         status_filter: str | None = None,
         workflow_filter: str | None = None,
+        tenant_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """List recent runs, newest first."""
+        """List recent runs, newest first, optionally scoped by tenant_id."""
         return self.db.list_runs(
             limit=limit,
             status_filter=status_filter,
             workflow_filter=workflow_filter,
+            tenant_id=tenant_id,
         )
 
     def save_analysis(
@@ -100,6 +102,8 @@ class SQLiteStorageAdapter(BaseStorageAdapter):
         verdict: str | None = None,
         confidence: float = 0.0,
         details: dict[str, Any] | None = None,
+        tenant_id: str = "default",
+        org_id: str = "default",
     ) -> None:
         """Persist an analyzer result row."""
         self.db.insert_analysis(
@@ -112,24 +116,27 @@ class SQLiteStorageAdapter(BaseStorageAdapter):
             verdict=verdict,
             confidence=confidence,
             details=details,
+            tenant_id=tenant_id,
+            org_id=org_id,
         )
 
     def query_metrics(
         self,
         run_id: str,
         metric_name: str | None = None,
+        tenant_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """
-        Query metrics for a specific run, with optional filtering by metric_name.
+        Query metrics for a specific run, with optional filtering by metric_name and tenant_id.
         """
-        all_metrics = self.db.get_metrics_for_run(run_id)
+        all_metrics = self.db.get_metrics_for_run(run_id, tenant_id=tenant_id)
         if metric_name is None:
             return all_metrics
         return [m for m in all_metrics if m.get("metric_name") == metric_name]
 
-    def get_steps(self, run_id: str) -> list[dict[str, Any]]:
-        """Fetch all steps for a run ordered by step index."""
-        return self.db.get_steps_for_run(run_id)
+    def get_steps(self, run_id: str, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        """Fetch all steps for a run ordered by step index, optionally scoped by tenant_id."""
+        return self.db.get_steps_for_run(run_id, tenant_id=tenant_id)
 
     def save_rule_matches(self, run_id: str, matches: list[Any]) -> int:
         """Persist rule matches for a run. Returns count inserted."""

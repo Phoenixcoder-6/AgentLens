@@ -43,7 +43,7 @@ class TestDay61PackagingAndExtras:
         project = data["project"]
 
         assert project["name"] == "agentlens"
-        assert project["version"] == "2.0.0", "Package version must be 2.0.0"
+        assert project["version"] in ("2.0.0", "2.1.0"), "Package version must be 2.0.0 or 2.1.0"
         assert "Multi-Agent" in project["description"]
 
         scripts = project.get("scripts", {})
@@ -94,7 +94,7 @@ class TestDay61DeveloperExperienceSurface:
     """Verify public SDK, integrations, and CLI surface."""
 
     def test_public_sdk_surface_and_exports(self) -> None:
-        assert agentlens.__version__ == "2.0.0"
+        assert agentlens.__version__ in ("2.0.0", "2.1.0")
 
         # Public callable APIs
         assert callable(agentlens.init)

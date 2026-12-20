@@ -82,6 +82,10 @@ class NormalizedStep:
     raw_input: str
     raw_output: str
 
+    # Multi-tenancy isolation
+    tenant_id: str = "default"
+    org_id: str = "default"
+
 
 @dataclass
 class NormalizedRun:
@@ -101,6 +105,8 @@ class NormalizedRun:
     total_tokens: int
     expected_output: str | None = None
     steps: list[NormalizedStep] = field(default_factory=list)
+    tenant_id: str = "default"
+    org_id: str = "default"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -150,6 +156,9 @@ class Normalizer:
         filtered_state = to_serializable(filtered_state)
         output_state = to_serializable(output_state)
 
+        t_id = getattr(step, "tenant_id", "default") or "default"
+        o_id = getattr(step, "org_id", "default") or "default"
+
         return NormalizedStep(
             schema_version=SCHEMA_VERSION,  # ← stamped here
             run_id=step.run_id,
@@ -166,6 +175,8 @@ class Normalizer:
             diff_summary=step.prompt or "",  # diff stored in prompt field
             raw_input=step.input or "",
             raw_output=step.output or "",
+            tenant_id=t_id,
+            org_id=o_id,
         )
 
     def normalize_run(self, run: RunTrace) -> NormalizedRun:
@@ -178,6 +189,9 @@ class Normalizer:
 
         normalized_steps = [self.normalize_step(s) for s in run.steps]
 
+        t_id = getattr(run, "tenant_id", "default") or "default"
+        o_id = getattr(run, "org_id", "default") or "default"
+
         return NormalizedRun(
             schema_version=SCHEMA_VERSION,  # ← stamped here
             run_id=run.run_id,
@@ -188,6 +202,8 @@ class Normalizer:
             total_tokens=int(run.total_tokens),
             expected_output=run.expected_output,
             steps=normalized_steps,
+            tenant_id=t_id,
+            org_id=o_id,
         )
 
     # ── Internal helpers ──────────────────────────────────────────────────────
