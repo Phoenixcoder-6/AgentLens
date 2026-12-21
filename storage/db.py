@@ -164,6 +164,51 @@ _CREATE_TENANT_INDICES = [
     "CREATE INDEX IF NOT EXISTS idx_metrics_tenant_run_id ON metrics(tenant_id, run_id);",
 ]
 
+_CREATE_API_KEYS = """
+CREATE TABLE IF NOT EXISTS api_keys (
+    key_id       TEXT PRIMARY KEY,
+    key_prefix   TEXT NOT NULL,
+    key_hash     TEXT NOT NULL UNIQUE,
+    name         TEXT NOT NULL,
+    user_id      TEXT NOT NULL,
+    tenant_id    TEXT NOT NULL DEFAULT 'default',
+    org_id       TEXT NOT NULL DEFAULT 'default',
+    scopes_json  TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    expires_at   TEXT,
+    revoked_at   TEXT,
+    last_used_at TEXT
+);
+"""
+
+_CREATE_ANALYSIS_JOBS = """
+CREATE TABLE IF NOT EXISTS analysis_jobs (
+    job_id       TEXT PRIMARY KEY,
+    run_id       TEXT NOT NULL,
+    tenant_id    TEXT NOT NULL DEFAULT 'default',
+    status       TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+"""
+
+_CREATE_RATE_LIMIT_BUCKETS = """
+CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+    bucket_key   TEXT PRIMARY KEY,
+    count        INTEGER NOT NULL DEFAULT 0,
+    reset_at     REAL NOT NULL
+);
+"""
+
+_CREATE_TIER2_INDICES = [
+    "CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);",
+    "CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant_id, revoked_at);",
+    "CREATE INDEX IF NOT EXISTS idx_analysis_jobs_tenant_created ON analysis_jobs(tenant_id, created_at DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_analysis_jobs_run_id ON analysis_jobs(run_id);",
+    "CREATE INDEX IF NOT EXISTS idx_rate_limit_reset ON rate_limit_buckets(reset_at);",
+]
+
 _ALL_DDL = [
     _CREATE_RUNS,
     _CREATE_STEPS,
@@ -171,8 +216,12 @@ _ALL_DDL = [
     _CREATE_METRICS,
     _CREATE_LLM_CACHE,
     _CREATE_RULE_MATCHES,
+    _CREATE_API_KEYS,
+    _CREATE_ANALYSIS_JOBS,
+    _CREATE_RATE_LIMIT_BUCKETS,
     *_CREATE_RULE_MATCHES_IDX,
     *_CREATE_SECONDARY_INDICES,
+    *_CREATE_TIER2_INDICES,
 ]
 
 
@@ -978,13 +1027,6 @@ class DatabaseManager:
                     (run_id,),
                 ).fetchall()
         return [dict(r) for r in rows]
-        """Fetch all metrics for a run."""
-        with self.connection() as conn:
-            rows = conn.execute(
-                "SELECT * FROM metrics WHERE run_id = ? ORDER BY step ASC, metric_name ASC",
-                (run_id,),
-            ).fetchall()
-        return [dict(r) for r in rows]
 
     # -- LLM Cache -------------------------------------------------------------
 
@@ -1184,6 +1226,295 @@ class DatabaseManager:
                 )
 
         return run_ids
+
+    # -- Persistent API Keys (Tier 2) ------------------------------------------
+
+    def create_api_key(
+        self,
+        *,
+        key_id: str,
+        key_prefix: str,
+        key_hash: str,
+        name: str,
+        user_id: str = "service_account",
+        tenant_id: str = "default",
+        org_id: str = "default",
+        scopes: list[str] | None = None,
+        created_at: str | None = None,
+        expires_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist a hashed API key record (raw secret is never stored)."""
+        now_iso = created_at or datetime.now(UTC).isoformat()
+        scopes_list = [str(s) for s in (scopes or ["runs:read"])]
+        with self.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO api_keys (
+                    key_id, key_prefix, key_hash, name, user_id,
+                    tenant_id, org_id, scopes_json, created_at, expires_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    key_id,
+                    key_prefix,
+                    key_hash,
+                    name,
+                    user_id,
+                    tenant_id,
+                    org_id,
+                    json.dumps(scopes_list),
+                    now_iso,
+                    expires_at,
+                ),
+            )
+        return {
+            "key_id": key_id,
+            "key_prefix": key_prefix,
+            "name": name,
+            "user_id": user_id,
+            "tenant_id": tenant_id,
+            "org_id": org_id,
+            "scopes": scopes_list,
+            "created_at": now_iso,
+            "expires_at": expires_at,
+            "revoked_at": None,
+            "last_used_at": None,
+        }
+
+    @staticmethod
+    def _format_api_key_row(row: Any, *, include_hash: bool = False) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            scopes = json.loads(d.pop("scopes_json", "[]") or "[]")
+        except Exception:
+            scopes = []
+        d["scopes"] = scopes
+        if not include_hash:
+            d.pop("key_hash", None)
+        return d
+
+    def get_api_key_by_hash(self, key_hash: str) -> dict[str, Any] | None:
+        """Lookup a persisted API key by its SHA-256 hex digest."""
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM api_keys WHERE key_hash = ?",
+                (key_hash,),
+            ).fetchone()
+        return self._format_api_key_row(row, include_hash=True) if row else None
+
+    def get_api_key(
+        self,
+        key_id: str,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Fetch API key metadata (without hash) by key_id, optionally tenant-scoped."""
+        with self.connection() as conn:
+            if tenant_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM api_keys WHERE key_id = ? AND tenant_id = ?",
+                    (key_id, tenant_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM api_keys WHERE key_id = ?",
+                    (key_id,),
+                ).fetchone()
+        return self._format_api_key_row(row, include_hash=False) if row else None
+
+    def list_api_keys(
+        self,
+        tenant_id: str | None = None,
+        include_revoked: bool = False,
+    ) -> list[dict[str, Any]]:
+        """List API key metadata rows, newest first, optionally scoped by tenant_id."""
+        query = "SELECT * FROM api_keys"
+        filters: list[str] = []
+        params: list[Any] = []
+        if tenant_id is not None:
+            filters.append("tenant_id = ?")
+            params.append(tenant_id)
+        if not include_revoked:
+            filters.append("revoked_at IS NULL")
+        if filters:
+            query += " WHERE " + " AND ".join(filters)
+        query += " ORDER BY created_at DESC"
+        with self.connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [self._format_api_key_row(r, include_hash=False) for r in rows]
+
+    def revoke_api_key(self, key_id: str, tenant_id: str | None = None) -> bool:
+        """Revoke an API key immediately. Returns True if a matching active key was revoked."""
+        now_iso = datetime.now(UTC).isoformat()
+        with self.connection() as conn:
+            if tenant_id is not None:
+                cur = conn.execute(
+                    "UPDATE api_keys SET revoked_at = ? WHERE key_id = ? AND tenant_id = ? AND revoked_at IS NULL",
+                    (now_iso, key_id, tenant_id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE api_keys SET revoked_at = ? WHERE key_id = ? AND revoked_at IS NULL",
+                    (now_iso, key_id),
+                )
+            return cur.rowcount > 0
+
+    def touch_api_key_usage(self, key_id: str) -> None:
+        """Update last_used_at timestamp for an API key."""
+        now_iso = datetime.now(UTC).isoformat()
+        with self.connection() as conn:
+            conn.execute(
+                "UPDATE api_keys SET last_used_at = ? WHERE key_id = ?",
+                (now_iso, key_id),
+            )
+
+    # -- Persistent Analysis Jobs (Tier 2) -------------------------------------
+
+    def save_analysis_job(self, job_dict: dict[str, Any]) -> None:
+        """Upsert an AnalysisJob payload into SQLite for crash/restart durability."""
+        now_iso = datetime.now(UTC).isoformat()
+        job_id = str(job_dict["job_id"])
+        run_id = str(job_dict["run_id"])
+        tenant_id = str(job_dict.get("tenant_id") or "default")
+        status_val = job_dict.get("status", "queued")
+        status_str = status_val.value if hasattr(status_val, "value") else str(status_val)
+        created_at = str(job_dict.get("created_at") or now_iso)
+        with self.connection() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO analysis_jobs
+                    (job_id, run_id, tenant_id, status, payload_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    run_id,
+                    tenant_id,
+                    status_str,
+                    json.dumps(job_dict),
+                    created_at,
+                    now_iso,
+                ),
+            )
+
+    def get_analysis_job(
+        self,
+        job_id: str,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Fetch a persisted AnalysisJob dict by job_id, optionally tenant-scoped."""
+        with self.connection() as conn:
+            if tenant_id is not None:
+                row = conn.execute(
+                    "SELECT payload_json FROM analysis_jobs WHERE job_id = ? AND tenant_id = ?",
+                    (job_id, tenant_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT payload_json FROM analysis_jobs WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+        if not row or not row["payload_json"]:
+            return None
+        try:
+            return json.loads(row["payload_json"])
+        except Exception:
+            return None
+
+    def list_analysis_jobs(
+        self,
+        run_id: str | None = None,
+        tenant_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """List persisted AnalysisJob dicts, newest first."""
+        query = "SELECT payload_json FROM analysis_jobs"
+        filters: list[str] = []
+        params: list[Any] = []
+        if run_id is not None:
+            filters.append("run_id = ?")
+            params.append(run_id)
+        if tenant_id is not None:
+            filters.append("tenant_id = ?")
+            params.append(tenant_id)
+        if filters:
+            query += " WHERE " + " AND ".join(filters)
+        query += " ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
+        with self.connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                results.append(json.loads(r["payload_json"]))
+            except Exception:
+                pass
+        return results
+
+    def delete_expired_analysis_jobs(self, cutoff_iso: str) -> int:
+        """Delete completed/failed analysis jobs older than cutoff_iso."""
+        with self.connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM analysis_jobs WHERE status IN ('completed', 'failed') AND updated_at < ?",
+                (cutoff_iso,),
+            )
+            return cur.rowcount
+
+    def clear_analysis_jobs(self) -> None:
+        """Clear persisted analysis jobs (primarily for test resets)."""
+        with self.connection() as conn:
+            conn.execute("DELETE FROM analysis_jobs")
+
+    # -- Shared SQL Rate Limit Buckets (Tier 2) --------------------------------
+
+    def increment_rate_limit_bucket(
+        self,
+        bucket_key: str,
+        window_seconds: int,
+        now_ts: float | None = None,
+    ) -> tuple[int, float]:
+        """
+        Atomically increment a fixed-window rate limit counter in SQLite.
+        Returns (current_count, reset_at_epoch_seconds).
+        """
+        now = time.time() if now_ts is None else now_ts
+        new_reset = now + float(window_seconds)
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT count, reset_at FROM rate_limit_buckets WHERE bucket_key = ?",
+                (bucket_key,),
+            ).fetchone()
+            if row is None or float(row["reset_at"]) <= now:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO rate_limit_buckets (bucket_key, count, reset_at)
+                    VALUES (?, 1, ?)
+                    """,
+                    (bucket_key, new_reset),
+                )
+                return 1, new_reset
+            new_count = int(row["count"]) + 1
+            reset_at = float(row["reset_at"])
+            conn.execute(
+                "UPDATE rate_limit_buckets SET count = ? WHERE bucket_key = ?",
+                (new_count, bucket_key),
+            )
+            return new_count, reset_at
+
+    def purge_expired_rate_limit_buckets(self, now_ts: float | None = None) -> int:
+        """Remove expired rate limit buckets."""
+        now = time.time() if now_ts is None else now_ts
+        with self.connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM rate_limit_buckets WHERE reset_at <= ?",
+                (now,),
+            )
+            return cur.rowcount
+
+    def clear_rate_limit_buckets(self) -> None:
+        """Clear all rate limit buckets (primarily for test resets)."""
+        with self.connection() as conn:
+            conn.execute("DELETE FROM rate_limit_buckets")
 
     # -- Utility ---------------------------------------------------------------
 

@@ -224,8 +224,39 @@ capture:
 analysis_worker:
   enabled: true                           # Enable background worker pool for analysis jobs
   max_workers: 4                          # Number of concurrent analysis threads
-  job_ttl_hours: 24                       # Job result retention in memory
+  job_ttl_hours: 24                       # Job result retention in hours
+  job_store: "sql"                        # "sql" | "redis" | "memory" (Tier 2 durable job store)
   webhook_timeout_sec: 5.0                # Webhook dispatch timeout in seconds
+
+# ─────────────────────────────────────────────
+# Enterprise API Auth & Rate Limiting (Tier 2)
+# ─────────────────────────────────────────────
+api:
+  auth_enabled: false                     # Set AGENTLENS_AUTH_ENABLED=1 in production
+  rate_limit:
+    enabled: false                        # Set AGENTLENS_RATE_LIMIT_ENABLED=1 in production
+    backend: "memory"                     # "memory" | "sql" | "redis"
+    requests_per_window: 120              # Max requests per tenant/principal per window
+    window_seconds: 60                    # Window duration in seconds
+
+# ─────────────────────────────────────────────
+# Enterprise Dashboard Auth & OIDC SSO (Tier 2)
+# ─────────────────────────────────────────────
+dashboard:
+  auth_enabled: false                     # Set AGENTLENS_DASHBOARD_AUTH_ENABLED=1 in production
+  disable_demo_users: false               # Set AGENTLENS_DISABLE_DEMO_USERS=1 in production
+  oidc:
+    enabled: false                        # Set AGENTLENS_OIDC_ENABLED=1 or configure issuer+client_id
+    provider_name: "SSO"                  # Display label on login button (e.g. Okta, Auth0, Google)
+    issuer: ""                            # e.g. https://accounts.google.com or https://your-org.okta.com
+    client_id: ""                         # OAuth2 / OIDC client ID
+    client_secret: ""                     # Prefer AGENTLENS_OIDC_CLIENT_SECRET env var
+    redirect_uri: "http://localhost:8080/auth/oidc/callback"
+    scopes: "openid email profile"
+    role_claim: "roles"
+    tenant_claim: "tenant_id"
+    default_role: "viewer"
+    default_tenant: "default"
 
 # ─────────────────────────────────────────────
 # Production SRE & Deployment Guards (Day 70)

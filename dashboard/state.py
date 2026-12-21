@@ -718,14 +718,16 @@ def explain_agent_evidence(agent, evidence, bundle):
         return f"LLM error: {exc}"
 
 
-def get_metrics_data() -> dict:
-    """Aggregate per-agent metrics across all runs for the Metrics view."""
+def get_metrics_data(tenant_id: str | None = None) -> dict:
+    """Aggregate per-agent metrics across runs for the Metrics view, optionally tenant-scoped."""
     db = get_db()
-    runs = db.list_runs(limit=200)
+    runs = db.list_runs(limit=200, tenant_id=tenant_id)
     agents: dict[str, dict] = {}
+    steps_fn = getattr(db, "get_steps_for_run", None) or getattr(db, "get_steps", None)
 
     for r in runs:
-        for s in db.get_steps_for_run(r["run_id"]):
+        step_rows = steps_fn(r["run_id"], tenant_id=tenant_id) if steps_fn else []
+        for s in step_rows:
             ag = s.get("agent", "unknown")
             lat = s.get("latency_ms", 0) or 0
             tok = s.get("tokens_total", 0) or 0

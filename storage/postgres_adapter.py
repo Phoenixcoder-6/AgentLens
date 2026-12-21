@@ -158,6 +158,43 @@ CREATE TABLE IF NOT EXISTS rule_matches (
 );
 """.strip()
 
+PG_CREATE_API_KEYS = """
+CREATE TABLE IF NOT EXISTS api_keys (
+    key_id       TEXT PRIMARY KEY,
+    key_prefix   TEXT NOT NULL,
+    key_hash     TEXT NOT NULL UNIQUE,
+    name         TEXT NOT NULL,
+    user_id      TEXT NOT NULL,
+    tenant_id    TEXT NOT NULL DEFAULT 'default',
+    org_id       TEXT NOT NULL DEFAULT 'default',
+    scopes_json  JSONB NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL,
+    expires_at   TIMESTAMPTZ,
+    revoked_at   TIMESTAMPTZ,
+    last_used_at TIMESTAMPTZ
+);
+""".strip()
+
+PG_CREATE_ANALYSIS_JOBS = """
+CREATE TABLE IF NOT EXISTS analysis_jobs (
+    job_id       TEXT PRIMARY KEY,
+    run_id       TEXT NOT NULL,
+    tenant_id    TEXT NOT NULL DEFAULT 'default',
+    status       TEXT NOT NULL,
+    payload_json JSONB NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL,
+    updated_at   TIMESTAMPTZ NOT NULL
+);
+""".strip()
+
+PG_CREATE_RATE_LIMIT_BUCKETS = """
+CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+    bucket_key   TEXT PRIMARY KEY,
+    count        INTEGER NOT NULL DEFAULT 0,
+    reset_at     DOUBLE PRECISION NOT NULL
+);
+""".strip()
+
 PG_INDICES = [
     "CREATE INDEX IF NOT EXISTS idx_pg_steps_run_step ON steps(run_id, step);",
     "CREATE INDEX IF NOT EXISTS idx_pg_metrics_run_step ON metrics(run_id, step);",
@@ -169,6 +206,28 @@ PG_INDICES = [
     "CREATE INDEX IF NOT EXISTS idx_pg_steps_tenant_run_id ON steps(tenant_id, run_id);",
     "CREATE INDEX IF NOT EXISTS idx_pg_analysis_tenant_run_id ON analysis(tenant_id, run_id);",
     "CREATE INDEX IF NOT EXISTS idx_pg_metrics_tenant_run_id ON metrics(tenant_id, run_id);",
+    "CREATE INDEX IF NOT EXISTS idx_pg_api_keys_hash ON api_keys(key_hash);",
+    "CREATE INDEX IF NOT EXISTS idx_pg_api_keys_tenant ON api_keys(tenant_id, revoked_at);",
+    "CREATE INDEX IF NOT EXISTS idx_pg_analysis_jobs_tenant_created ON analysis_jobs(tenant_id, created_at DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_pg_analysis_jobs_run_id ON analysis_jobs(run_id);",
+    "CREATE INDEX IF NOT EXISTS idx_pg_rate_limit_reset ON rate_limit_buckets(reset_at);",
+]
+
+PG_RLS_TABLES = ("runs", "steps", "analysis", "metrics", "api_keys", "analysis_jobs")
+
+PG_RLS_STATEMENTS = [
+    stmt
+    for tbl in PG_RLS_TABLES
+    for stmt in (
+        f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY;",
+        f"DROP POLICY IF EXISTS {tbl}_tenant_isolation ON {tbl};",
+        (
+            f"CREATE POLICY {tbl}_tenant_isolation ON {tbl} "
+            f"USING (current_setting('app.current_tenant', true) IS NULL "
+            f"OR current_setting('app.current_tenant', true) = '' "
+            f"OR tenant_id = current_setting('app.current_tenant', true));"
+        ),
+    )
 ]
 
 PG_ALL_DDL = [
@@ -177,6 +236,9 @@ PG_ALL_DDL = [
     PG_CREATE_ANALYSIS,
     PG_CREATE_METRICS,
     PG_CREATE_RULE_MATCHES,
+    PG_CREATE_API_KEYS,
+    PG_CREATE_ANALYSIS_JOBS,
+    PG_CREATE_RATE_LIMIT_BUCKETS,
     *PG_INDICES,
 ]
 
@@ -190,6 +252,10 @@ class _MockPostgresStore:
         self.analysis: list[dict[str, Any]] = []
         self.metrics: list[dict[str, Any]] = []
         self.rule_matches: list[dict[str, Any]] = []
+        self.api_keys: dict[str, dict[str, Any]] = {}
+        self.analysis_jobs: dict[str, dict[str, Any]] = {}
+        self.rate_limit_buckets: dict[str, tuple[int, float]] = {}
+        self.current_session_tenant: str | None = None
         self.initialized: bool = False
 
     def clear(self) -> None:
@@ -198,6 +264,10 @@ class _MockPostgresStore:
         self.analysis.clear()
         self.metrics.clear()
         self.rule_matches.clear()
+        self.api_keys.clear()
+        self.analysis_jobs.clear()
+        self.rate_limit_buckets.clear()
+        self.current_session_tenant = None
         self.initialized = False
 
 
@@ -408,6 +478,25 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
     def get_ddl(self) -> list[str]:
         """Return all PostgreSQL DDL statements."""
         return list(PG_ALL_DDL)
+
+    def get_rls_ddl(self) -> list[str]:
+        """Return PostgreSQL Row-Level Security (RLS) policy DDL statements."""
+        return list(PG_RLS_STATEMENTS)
+
+    def set_session_tenant(self, tenant_id: str | None) -> None:
+        """
+        Bind the PostgreSQL session GUC `app.current_tenant` for Row-Level Security.
+        Passing None or '' clears the session restriction (global admin context).
+        """
+        val = tenant_id or ""
+        if self.mock_mode:
+            self._mock_store.current_session_tenant = tenant_id
+            return
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        with self._live_conn.cursor() as cur:
+            cur.execute("SELECT set_config('app.current_tenant', %s, false);", (val,))
+        self._live_conn.commit()
 
     def initialize(self) -> None:
         """Create tables and indexes in PostgreSQL database."""
@@ -682,10 +771,15 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
     ) -> dict[str, Any] | None:
         """Fetch a single run by run_id, optionally scoped by tenant_id and hydrating >64KB blobs."""
         result: dict[str, Any] | None = None
+        eff_tenant = (
+            tenant_id
+            if tenant_id is not None
+            else (self._mock_store.current_session_tenant if self.mock_mode else None)
+        )
         if self.mock_mode:
             r = self._mock_store.runs.get(run_id)
-            if r is not None and tenant_id is not None:
-                if r.get("tenant_id", "default") != tenant_id:
+            if r is not None and eff_tenant is not None:
+                if r.get("tenant_id", "default") != eff_tenant:
                     return None
             result = dict(r) if r is not None else None
         else:
@@ -727,9 +821,12 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
     ) -> list[dict[str, Any]]:
         """List recent runs, newest first, optionally scoped by tenant_id."""
         if self.mock_mode:
+            eff_tenant = (
+                tenant_id if tenant_id is not None else self._mock_store.current_session_tenant
+            )
             results = list(self._mock_store.runs.values())
-            if tenant_id is not None:
-                results = [r for r in results if r.get("tenant_id", "default") == tenant_id]
+            if eff_tenant is not None:
+                results = [r for r in results if r.get("tenant_id", "default") == eff_tenant]
             if status_filter:
                 results = [r for r in results if r["status"] == status_filter]
             if workflow_filter:
@@ -981,6 +1078,689 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
                 cur.execute("DELETE FROM runs WHERE timestamp < %s;", (cutoff_iso,))
                 self._live_conn.commit()
             return affected
+
+    # ── DatabaseManager Parity Methods (Tier 2) ──────────────────────────────
+
+    def get_steps_for_run(self, run_id: str, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        """Alias for get_steps providing DatabaseManager parity."""
+        eff_tenant = (
+            tenant_id
+            if tenant_id is not None
+            else (self._mock_store.current_session_tenant if self.mock_mode else None)
+        )
+        return self.get_steps(run_id, tenant_id=eff_tenant)
+
+    def get_metrics_for_run(
+        self, run_id: str, tenant_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Alias for query_metrics providing DatabaseManager parity."""
+        eff_tenant = (
+            tenant_id
+            if tenant_id is not None
+            else (self._mock_store.current_session_tenant if self.mock_mode else None)
+        )
+        return self.query_metrics(run_id, tenant_id=eff_tenant)
+
+    def insert_rule_matches(self, run_id: str, matches: list[Any], conn: Any = None) -> int:
+        """Alias for save_rule_matches providing DatabaseManager parity."""
+        return self.save_rule_matches(run_id, matches)
+
+    def get_rule_matches_for_run(self, run_id: str) -> list[dict[str, Any]]:
+        """Alias for get_rule_matches providing DatabaseManager parity."""
+        return self.get_rule_matches(run_id)
+
+    def insert_analysis(
+        self,
+        run_id: str,
+        analyzer: str,
+        timestamp: str,
+        schema_version: str = SCHEMA_VERSION,
+        step: int | None = None,
+        category: str | None = None,
+        verdict: str | None = None,
+        confidence: float = 0.0,
+        details: dict[str, Any] | None = None,
+        conn: Any = None,
+        tenant_id: str = "default",
+        org_id: str = "default",
+    ) -> None:
+        """DatabaseManager-compatible wrapper around save_analysis."""
+        self.save_analysis(
+            run_id=run_id,
+            analyzer=analyzer,
+            timestamp=timestamp,
+            schema_version=schema_version,
+            step=step,
+            category=category,
+            verdict=verdict,
+            confidence=confidence,
+            details=details,
+            tenant_id=tenant_id,
+            org_id=org_id,
+        )
+
+    def get_analysis(
+        self,
+        run_id: str,
+        analyzer: str | None = None,
+        tenant_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch analysis records for a run, optionally filtered by analyzer and tenant_id."""
+        eff_tenant = (
+            tenant_id
+            if tenant_id is not None
+            else (self._mock_store.current_session_tenant if self.mock_mode else None)
+        )
+        if self.mock_mode:
+            rows = [a for a in self._mock_store.analysis if a["run_id"] == run_id]
+            if eff_tenant is not None:
+                rows = [a for a in rows if a.get("tenant_id", "default") == eff_tenant]
+            if analyzer is not None:
+                rows = [a for a in rows if a.get("analyzer") == analyzer]
+            return [dict(r) for r in rows]
+
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+
+        query = "SELECT * FROM analysis WHERE run_id = %s"
+        params: list[Any] = [run_id]
+        if tenant_id is not None:
+            query += " AND tenant_id = %s"
+            params.append(tenant_id)
+        if analyzer is not None:
+            query += " AND analyzer = %s"
+            params.append(analyzer)
+        query += " ORDER BY id ASC;"
+
+        with self._live_conn.cursor() as cur:
+            cur.execute(query, tuple(params))
+            db_rows = cur.fetchall()
+            colnames = [desc[0] for desc in cur.description]
+            return [dict(zip(colnames, r, strict=False)) for r in db_rows]
+
+    def insert_metric(
+        self,
+        run_id: str,
+        metric_name: str,
+        metric_value: float,
+        timestamp: str,
+        schema_version: str = SCHEMA_VERSION,
+        step: int | None = None,
+        agent: str | None = None,
+        metric_unit: str = "",
+        conn: Any = None,
+        tenant_id: str = "default",
+        org_id: str = "default",
+    ) -> None:
+        """Insert a single named metric row."""
+        if self.mock_mode:
+            self._mock_store.metrics.append(
+                {
+                    "run_id": run_id,
+                    "step": step,
+                    "agent": agent,
+                    "metric_name": metric_name,
+                    "metric_value": metric_value,
+                    "metric_unit": metric_unit,
+                    "timestamp": timestamp,
+                    "schema_version": schema_version,
+                    "tenant_id": tenant_id,
+                    "org_id": org_id,
+                }
+            )
+            return
+
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+
+        sql = """
+        INSERT INTO metrics (run_id, step, agent, metric_name, metric_value, metric_unit, timestamp, schema_version, tenant_id, org_id)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+        """
+        with self._live_conn.cursor() as cur:
+            cur.execute(
+                sql,
+                (
+                    run_id,
+                    step,
+                    agent,
+                    metric_name,
+                    metric_value,
+                    metric_unit,
+                    timestamp,
+                    schema_version,
+                    tenant_id,
+                    org_id,
+                ),
+            )
+        self._live_conn.commit()
+
+    def save_blast_radius(self, report: Any, conn: Any = None) -> None:
+        """Persist a BlastRadiusReport into the analysis & metrics tables."""
+        report_dict = report.model_dump() if hasattr(report, "model_dump") else dict(report)
+        run_id = str(report_dict.get("run_id", ""))
+        ts = _iso(report_dict.get("timestamp", datetime.now(UTC).isoformat()))
+        schema_ver = str(report_dict.get("schema_version", SCHEMA_VERSION))
+        t_id = str(report_dict.get("tenant_id", "default") or "default")
+        o_id = str(report_dict.get("org_id", "default") or "default")
+        self.save_analysis(
+            run_id=run_id,
+            analyzer="blast_radius",
+            category="causal",
+            verdict="calculated",
+            confidence=1.0,
+            details=report_dict,
+            timestamp=ts,
+            schema_version=schema_ver,
+            tenant_id=t_id,
+            org_id=o_id,
+        )
+        self.insert_metric(
+            run_id,
+            "wasted_cost_usd",
+            float(report_dict.get("wasted_cost_usd", 0.0)),
+            ts,
+            schema_ver,
+            metric_unit="USD",
+            tenant_id=t_id,
+            org_id=o_id,
+        )
+
+    def get_blast_radius(self, run_id: str, tenant_id: str | None = None) -> dict[str, Any] | None:
+        """Fetch the latest blast radius analysis payload for a run, optionally tenant-scoped."""
+        rows = self.get_analysis(run_id, analyzer="blast_radius", tenant_id=tenant_id)
+        if not rows:
+            return None
+        raw = rows[-1].get("details_json")
+        if isinstance(raw, dict):
+            return raw
+        if not raw:
+            return None
+        try:
+            return json.loads(str(raw))
+        except Exception:
+            return None
+
+    def save_remediation_patch(self, patch: Any, conn: Any = None) -> None:
+        """Persist a RemediationPatch into the analysis table."""
+        patch_dict = patch.model_dump() if hasattr(patch, "model_dump") else dict(patch)
+        run_id = str(patch_dict.get("run_id", ""))
+        ts = _iso(patch_dict.get("timestamp", datetime.now(UTC).isoformat()))
+        schema_ver = str(patch_dict.get("schema_version", SCHEMA_VERSION))
+        conf = float(patch_dict.get("confidence", 0.9))
+        t_id = str(patch_dict.get("tenant_id", "default") or "default")
+        o_id = str(patch_dict.get("org_id", "default") or "default")
+        self.save_analysis(
+            run_id=run_id,
+            analyzer="prompt_fixer",
+            category="remediation",
+            verdict="patch_generated",
+            confidence=conf,
+            details=patch_dict,
+            timestamp=ts,
+            schema_version=schema_ver,
+            tenant_id=t_id,
+            org_id=o_id,
+        )
+
+    def get_remediation_patch(
+        self,
+        run_id: str,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Fetch the latest prompt remediation patch for a run, optionally tenant-scoped."""
+        rows = self.get_analysis(run_id, analyzer="prompt_fixer", tenant_id=tenant_id)
+        if not rows:
+            return None
+        raw = rows[-1].get("details_json")
+        if isinstance(raw, dict):
+            return raw
+        if not raw:
+            return None
+        try:
+            return json.loads(str(raw))
+        except Exception:
+            return None
+
+    # ── Persistent API Keys (Tier 2) ─────────────────────────────────────────
+
+    def create_api_key(
+        self,
+        *,
+        key_id: str,
+        key_prefix: str,
+        key_hash: str,
+        name: str,
+        user_id: str = "service_account",
+        tenant_id: str = "default",
+        org_id: str = "default",
+        scopes: list[str] | None = None,
+        created_at: str | None = None,
+        expires_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist a hashed API key record."""
+        now_iso = created_at or datetime.now(UTC).isoformat()
+        scopes_list = [str(s) for s in (scopes or ["runs:read"])]
+        record = {
+            "key_id": key_id,
+            "key_prefix": key_prefix,
+            "key_hash": key_hash,
+            "name": name,
+            "user_id": user_id,
+            "tenant_id": tenant_id,
+            "org_id": org_id,
+            "scopes": scopes_list,
+            "created_at": now_iso,
+            "expires_at": expires_at,
+            "revoked_at": None,
+            "last_used_at": None,
+        }
+        if self.mock_mode:
+            self._mock_store.api_keys[key_id] = dict(record)
+        else:
+            if self._live_conn is None:
+                self._live_conn = self._connect_with_retry()
+            with self._live_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO api_keys (
+                        key_id, key_prefix, key_hash, name, user_id,
+                        tenant_id, org_id, scopes_json, created_at, expires_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+                    """,
+                    (
+                        key_id,
+                        key_prefix,
+                        key_hash,
+                        name,
+                        user_id,
+                        tenant_id,
+                        org_id,
+                        json.dumps(scopes_list),
+                        now_iso,
+                        expires_at,
+                    ),
+                )
+            self._live_conn.commit()
+        public_record = dict(record)
+        public_record.pop("key_hash", None)
+        return public_record
+
+    @staticmethod
+    def _normalize_pg_api_key(row: dict[str, Any], *, include_hash: bool = False) -> dict[str, Any]:
+        d = dict(row)
+        if "scopes_json" in d:
+            raw_scopes = d.pop("scopes_json")
+            d["scopes"] = (
+                raw_scopes if isinstance(raw_scopes, list) else json.loads(raw_scopes or "[]")
+            )
+        for ts_field in ("created_at", "expires_at", "revoked_at", "last_used_at"):
+            if d.get(ts_field) is not None and not isinstance(d[ts_field], str):
+                d[ts_field] = _iso(d[ts_field])
+        if not include_hash:
+            d.pop("key_hash", None)
+        return d
+
+    def get_api_key_by_hash(self, key_hash: str) -> dict[str, Any] | None:
+        """Lookup a persisted API key by its SHA-256 hex digest."""
+        if self.mock_mode:
+            for rec in self._mock_store.api_keys.values():
+                if rec.get("key_hash") == key_hash:
+                    return dict(rec)
+            return None
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        with self._live_conn.cursor() as cur:
+            cur.execute("SELECT * FROM api_keys WHERE key_hash = %s;", (key_hash,))
+            row = cur.fetchone()
+            if not row:
+                return None
+            colnames = [desc[0] for desc in cur.description]
+            return self._normalize_pg_api_key(
+                dict(zip(colnames, row, strict=False)), include_hash=True
+            )
+
+    def get_api_key(
+        self,
+        key_id: str,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Fetch API key metadata (without hash) by key_id, optionally tenant-scoped."""
+        eff_tenant = (
+            tenant_id
+            if tenant_id is not None
+            else (self._mock_store.current_session_tenant if self.mock_mode else None)
+        )
+        if self.mock_mode:
+            rec = self._mock_store.api_keys.get(key_id)
+            if not rec:
+                return None
+            if eff_tenant is not None and rec.get("tenant_id", "default") != eff_tenant:
+                return None
+            return self._normalize_pg_api_key(rec, include_hash=False)
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        with self._live_conn.cursor() as cur:
+            if tenant_id is not None:
+                cur.execute(
+                    "SELECT * FROM api_keys WHERE key_id = %s AND tenant_id = %s;",
+                    (key_id, tenant_id),
+                )
+            else:
+                cur.execute("SELECT * FROM api_keys WHERE key_id = %s;", (key_id,))
+            row = cur.fetchone()
+            if not row:
+                return None
+            colnames = [desc[0] for desc in cur.description]
+            return self._normalize_pg_api_key(
+                dict(zip(colnames, row, strict=False)), include_hash=False
+            )
+
+    def list_api_keys(
+        self,
+        tenant_id: str | None = None,
+        include_revoked: bool = False,
+    ) -> list[dict[str, Any]]:
+        """List API key metadata rows, newest first, optionally scoped by tenant_id."""
+        eff_tenant = (
+            tenant_id
+            if tenant_id is not None
+            else (self._mock_store.current_session_tenant if self.mock_mode else None)
+        )
+        if self.mock_mode:
+            rows = list(self._mock_store.api_keys.values())
+            if eff_tenant is not None:
+                rows = [r for r in rows if r.get("tenant_id", "default") == eff_tenant]
+            if not include_revoked:
+                rows = [r for r in rows if r.get("revoked_at") is None]
+            rows.sort(key=lambda r: str(r.get("created_at", "")), reverse=True)
+            return [self._normalize_pg_api_key(r, include_hash=False) for r in rows]
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        query = "SELECT * FROM api_keys"
+        filters: list[str] = []
+        params: list[Any] = []
+        if tenant_id is not None:
+            filters.append("tenant_id = %s")
+            params.append(tenant_id)
+        if not include_revoked:
+            filters.append("revoked_at IS NULL")
+        if filters:
+            query += " WHERE " + " AND ".join(filters)
+        query += " ORDER BY created_at DESC;"
+        with self._live_conn.cursor() as cur:
+            cur.execute(query, tuple(params))
+            db_rows = cur.fetchall()
+            colnames = [desc[0] for desc in cur.description]
+            return [
+                self._normalize_pg_api_key(dict(zip(colnames, r, strict=False)), include_hash=False)
+                for r in db_rows
+            ]
+
+    def revoke_api_key(self, key_id: str, tenant_id: str | None = None) -> bool:
+        """Revoke an API key immediately."""
+        now_iso = datetime.now(UTC).isoformat()
+        eff_tenant = (
+            tenant_id
+            if tenant_id is not None
+            else (self._mock_store.current_session_tenant if self.mock_mode else None)
+        )
+        if self.mock_mode:
+            rec = self._mock_store.api_keys.get(key_id)
+            if not rec or rec.get("revoked_at") is not None:
+                return False
+            if eff_tenant is not None and rec.get("tenant_id", "default") != eff_tenant:
+                return False
+            rec["revoked_at"] = now_iso
+            return True
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        with self._live_conn.cursor() as cur:
+            if tenant_id is not None:
+                cur.execute(
+                    "UPDATE api_keys SET revoked_at = %s WHERE key_id = %s AND tenant_id = %s AND revoked_at IS NULL;",
+                    (now_iso, key_id, tenant_id),
+                )
+            else:
+                cur.execute(
+                    "UPDATE api_keys SET revoked_at = %s WHERE key_id = %s AND revoked_at IS NULL;",
+                    (now_iso, key_id),
+                )
+            revoked = cur.rowcount > 0
+        self._live_conn.commit()
+        return revoked
+
+    def touch_api_key_usage(self, key_id: str) -> None:
+        """Record last_used_at timestamp for an API key."""
+        now_iso = datetime.now(UTC).isoformat()
+        if self.mock_mode:
+            rec = self._mock_store.api_keys.get(key_id)
+            if rec:
+                rec["last_used_at"] = now_iso
+            return
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        with self._live_conn.cursor() as cur:
+            cur.execute(
+                "UPDATE api_keys SET last_used_at = %s WHERE key_id = %s;", (now_iso, key_id)
+            )
+        self._live_conn.commit()
+
+    # ── Persistent Analysis Jobs (Tier 2) ────────────────────────────────────
+
+    def save_analysis_job(self, job_dict: dict[str, Any]) -> None:
+        """Upsert an AnalysisJob payload into PostgreSQL."""
+        now_iso = datetime.now(UTC).isoformat()
+        job_id = str(job_dict["job_id"])
+        run_id = str(job_dict["run_id"])
+        tenant_id = str(job_dict.get("tenant_id") or "default")
+        status_val = job_dict.get("status", "queued")
+        status_str = status_val.value if hasattr(status_val, "value") else str(status_val)
+        created_at = str(job_dict.get("created_at") or now_iso)
+        if self.mock_mode:
+            self._mock_store.analysis_jobs[job_id] = {
+                "job_id": job_id,
+                "run_id": run_id,
+                "tenant_id": tenant_id,
+                "status": status_str,
+                "payload_json": dict(job_dict),
+                "created_at": created_at,
+                "updated_at": now_iso,
+            }
+            return
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        with self._live_conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO analysis_jobs (job_id, run_id, tenant_id, status, payload_json, created_at, updated_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (job_id) DO UPDATE SET
+                    status = EXCLUDED.status,
+                    payload_json = EXCLUDED.payload_json,
+                    updated_at = EXCLUDED.updated_at;
+                """,
+                (job_id, run_id, tenant_id, status_str, json.dumps(job_dict), created_at, now_iso),
+            )
+        self._live_conn.commit()
+
+    def get_analysis_job(
+        self,
+        job_id: str,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Fetch a persisted AnalysisJob dict by job_id, optionally tenant-scoped."""
+        eff_tenant = (
+            tenant_id
+            if tenant_id is not None
+            else (self._mock_store.current_session_tenant if self.mock_mode else None)
+        )
+        if self.mock_mode:
+            rec = self._mock_store.analysis_jobs.get(job_id)
+            if not rec:
+                return None
+            if eff_tenant is not None and rec.get("tenant_id", "default") != eff_tenant:
+                return None
+            return dict(rec["payload_json"])
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        with self._live_conn.cursor() as cur:
+            if tenant_id is not None:
+                cur.execute(
+                    "SELECT payload_json FROM analysis_jobs WHERE job_id = %s AND tenant_id = %s;",
+                    (job_id, tenant_id),
+                )
+            else:
+                cur.execute("SELECT payload_json FROM analysis_jobs WHERE job_id = %s;", (job_id,))
+            row = cur.fetchone()
+            if not row or not row[0]:
+                return None
+            return row[0] if isinstance(row[0], dict) else json.loads(str(row[0]))
+
+    def list_analysis_jobs(
+        self,
+        run_id: str | None = None,
+        tenant_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """List persisted AnalysisJob dicts, newest first."""
+        eff_tenant = (
+            tenant_id
+            if tenant_id is not None
+            else (self._mock_store.current_session_tenant if self.mock_mode else None)
+        )
+        if self.mock_mode:
+            recs = list(self._mock_store.analysis_jobs.values())
+            if run_id is not None:
+                recs = [r for r in recs if r["run_id"] == run_id]
+            if eff_tenant is not None:
+                recs = [r for r in recs if r.get("tenant_id", "default") == eff_tenant]
+            recs.sort(key=lambda r: str(r.get("created_at", "")), reverse=True)
+            return [dict(r["payload_json"]) for r in recs[:limit]]
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        query = "SELECT payload_json FROM analysis_jobs"
+        filters: list[str] = []
+        params: list[Any] = []
+        if run_id is not None:
+            filters.append("run_id = %s")
+            params.append(run_id)
+        if tenant_id is not None:
+            filters.append("tenant_id = %s")
+            params.append(tenant_id)
+        if filters:
+            query += " WHERE " + " AND ".join(filters)
+        query += " ORDER BY created_at DESC LIMIT %s;"
+        params.append(limit)
+        with self._live_conn.cursor() as cur:
+            cur.execute(query, tuple(params))
+            rows = cur.fetchall()
+            return [r[0] if isinstance(r[0], dict) else json.loads(str(r[0])) for r in rows]
+
+    def delete_expired_analysis_jobs(self, cutoff_iso: str) -> int:
+        """Delete completed/failed analysis jobs older than cutoff_iso."""
+        if self.mock_mode:
+            to_del = [
+                jid
+                for jid, r in self._mock_store.analysis_jobs.items()
+                if r.get("status") in ("completed", "failed")
+                and r.get("updated_at", "") < cutoff_iso
+            ]
+            for jid in to_del:
+                self._mock_store.analysis_jobs.pop(jid, None)
+            return len(to_del)
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        with self._live_conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM analysis_jobs WHERE status IN ('completed', 'failed') AND updated_at < %s;",
+                (cutoff_iso,),
+            )
+            deleted = cur.rowcount
+        self._live_conn.commit()
+        return deleted
+
+    def clear_analysis_jobs(self) -> None:
+        """Clear persisted analysis jobs."""
+        if self.mock_mode:
+            self._mock_store.analysis_jobs.clear()
+            return
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        with self._live_conn.cursor() as cur:
+            cur.execute("DELETE FROM analysis_jobs;")
+        self._live_conn.commit()
+
+    # ── Shared SQL Rate Limit Buckets (Tier 2) ───────────────────────────────
+
+    def increment_rate_limit_bucket(
+        self,
+        bucket_key: str,
+        window_seconds: int,
+        now_ts: float | None = None,
+    ) -> tuple[int, float]:
+        """Atomically increment a fixed-window rate limit counter."""
+        now = time.time() if now_ts is None else now_ts
+        new_reset = now + float(window_seconds)
+        if self.mock_mode:
+            existing = self._mock_store.rate_limit_buckets.get(bucket_key)
+            if existing is None or existing[1] <= now:
+                self._mock_store.rate_limit_buckets[bucket_key] = (1, new_reset)
+                return 1, new_reset
+            new_count = existing[0] + 1
+            self._mock_store.rate_limit_buckets[bucket_key] = (new_count, existing[1])
+            return new_count, existing[1]
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        with self._live_conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO rate_limit_buckets (bucket_key, count, reset_at)
+                VALUES (%s, 1, %s)
+                ON CONFLICT (bucket_key) DO UPDATE SET
+                    count = CASE
+                        WHEN rate_limit_buckets.reset_at <= %s THEN 1
+                        ELSE rate_limit_buckets.count + 1
+                    END,
+                    reset_at = CASE
+                        WHEN rate_limit_buckets.reset_at <= %s THEN %s
+                        ELSE rate_limit_buckets.reset_at
+                    END
+                RETURNING count, reset_at;
+                """,
+                (bucket_key, new_reset, now, now, new_reset),
+            )
+            row = cur.fetchone()
+        self._live_conn.commit()
+        return (int(row[0]), float(row[1])) if row else (1, new_reset)
+
+    def purge_expired_rate_limit_buckets(self, now_ts: float | None = None) -> int:
+        """Remove expired rate limit buckets."""
+        now = time.time() if now_ts is None else now_ts
+        if self.mock_mode:
+            expired = [k for k, (_, r) in self._mock_store.rate_limit_buckets.items() if r <= now]
+            for k in expired:
+                self._mock_store.rate_limit_buckets.pop(k, None)
+            return len(expired)
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        with self._live_conn.cursor() as cur:
+            cur.execute("DELETE FROM rate_limit_buckets WHERE reset_at <= %s;", (now,))
+            deleted = cur.rowcount
+        self._live_conn.commit()
+        return deleted
+
+    def clear_rate_limit_buckets(self) -> None:
+        """Clear all rate limit buckets."""
+        if self.mock_mode:
+            self._mock_store.rate_limit_buckets.clear()
+            return
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        with self._live_conn.cursor() as cur:
+            cur.execute("DELETE FROM rate_limit_buckets;")
+        self._live_conn.commit()
 
     def table_counts(self) -> dict[str, int]:
         """Return row counts for all tables."""

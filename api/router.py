@@ -45,10 +45,13 @@ from analyzers.worker import get_job_manager  # noqa: E402
 from api.auth import (  # noqa: E402
     ApiScope,
     SecurityPrincipal,
+    create_persisted_api_key,
     get_current_principal,
     require_scope,
+    rotate_persisted_api_key,
 )
 from api.metrics import generate_prometheus_metrics  # noqa: E402
+from api.rate_limiter import enforce_rate_limit  # noqa: E402
 
 # ── Optional auth ─────────────────────────────────────────────────────────────
 
@@ -123,6 +126,7 @@ class AnalysisTriggerRequest(BaseModel):
 class JobStatusResponse(BaseModel):
     job_id: str
     run_id: str
+    tenant_id: str = "default"
     status: str
     created_at: str
     started_at: str | None = None
@@ -170,11 +174,38 @@ class OTLPResponse(BaseModel):
     run_ids: list[str] = Field(default_factory=list)
 
 
+class ApiKeyCreateRequest(BaseModel):
+    name: str
+    user_id: str = "service_account"
+    tenant_id: str | None = None
+    org_id: str | None = None
+    scopes: list[str] = Field(default_factory=lambda: [ApiScope.RUNS_READ.value])
+    expires_in_days: int | None = None
+
+
+class ApiKeyMetadataResponse(BaseModel):
+    key_id: str
+    key_prefix: str
+    name: str
+    user_id: str
+    tenant_id: str
+    org_id: str
+    scopes: list[str]
+    created_at: str
+    expires_at: str | None = None
+    revoked_at: str | None = None
+    last_used_at: str | None = None
+
+
+class ApiKeyCreateResponse(ApiKeyMetadataResponse):
+    api_key: str
+
+
 # ── Startup time for uptime calculation ───────────────────────────────────────
 _START_TIME = datetime.datetime.now(datetime.UTC)
 
 # ── Router ────────────────────────────────────────────────────────────────────
-router = APIRouter(dependencies=[Depends(get_current_principal)])
+router = APIRouter(dependencies=[Depends(get_current_principal), Depends(enforce_rate_limit)])
 
 
 @router.get("/runs", response_model=list[RunSummary])
@@ -266,8 +297,8 @@ def get_verdict(
         else principal.tenant_id
     )
     if effective_tenant is not None:
-        row = db.get_run(run_id)
-        if row and row.get("tenant_id") != effective_tenant:
+        row = db.get_run(run_id, tenant_id=effective_tenant)
+        if not row:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
 
     cached = _state.get_cached(run_id)
@@ -326,8 +357,8 @@ def trigger_analysis(
         else principal.tenant_id
     )
     if effective_tenant is not None:
-        row = db.get_run(run_id)
-        if row and row.get("tenant_id") != effective_tenant:
+        row = db.get_run(run_id, tenant_id=effective_tenant)
+        if not row:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
 
     if sync:
@@ -375,9 +406,13 @@ def trigger_analysis(
             error=None,
         )
 
-    # Asynchronous background job (Day 69 default)
+    # Asynchronous background job (Day 69 default, Tier 2 durable + tenant-scoped)
     webhook_url = payload.webhook_url if payload else None
-    job = get_job_manager().submit_job(run_id=run_id, webhook_url=webhook_url)
+    job = get_job_manager().submit_job(
+        run_id=run_id,
+        webhook_url=webhook_url,
+        tenant_id=principal.tenant_id,
+    )
 
     response.status_code = status.HTTP_202_ACCEPTED
     return AnalysisJobResponse(
@@ -394,8 +429,13 @@ def get_job_status(
     job_id: str,
     principal: SecurityPrincipal = Depends(require_scope(ApiScope.ANALYSIS_READ)),
 ) -> JobStatusResponse:
-    """Fetch status and analysis results of a background analysis job."""
-    job = get_job_manager().get_job(job_id)
+    """Fetch status and analysis results of a background analysis job, scoped by tenant."""
+    effective_tenant = (
+        None
+        if (principal.has_scope(ApiScope.ALL) and principal.tenant_id == "default")
+        else principal.tenant_id
+    )
+    job = get_job_manager().get_job(job_id, tenant_id=effective_tenant)
     if not job:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
     return JobStatusResponse(**job.model_dump())
@@ -407,9 +447,99 @@ def list_jobs(
     limit: int = 50,
     principal: SecurityPrincipal = Depends(require_scope(ApiScope.ANALYSIS_READ)),
 ) -> list[JobStatusResponse]:
-    """List recent background analysis jobs."""
-    jobs = get_job_manager().list_jobs(run_id=run_id, limit=limit)
+    """List recent background analysis jobs, scoped by tenant."""
+    effective_tenant = (
+        None
+        if (principal.has_scope(ApiScope.ALL) and principal.tenant_id == "default")
+        else principal.tenant_id
+    )
+    jobs = get_job_manager().list_jobs(run_id=run_id, limit=limit, tenant_id=effective_tenant)
     return [JobStatusResponse(**j.model_dump()) for j in jobs]
+
+
+# ── Persistent API Key Management Endpoints (Tier 2) ─────────────────────────
+
+
+@router.post(
+    "/keys",
+    response_model=ApiKeyCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_api_key_endpoint(
+    payload: ApiKeyCreateRequest,
+    principal: SecurityPrincipal = Depends(require_scope(ApiScope.ADMIN)),
+) -> ApiKeyCreateResponse:
+    """Create a persistent DB-backed API key. The raw secret is returned once."""
+    is_global_admin = principal.has_scope(ApiScope.ALL) and principal.tenant_id == "default"
+    target_tenant = (
+        payload.tenant_id if (is_global_admin and payload.tenant_id) else principal.tenant_id
+    )
+    target_org = payload.org_id if (is_global_admin and payload.org_id) else principal.org_id
+
+    created = create_persisted_api_key(
+        name=payload.name,
+        user_id=payload.user_id,
+        tenant_id=target_tenant,
+        org_id=target_org,
+        scopes=payload.scopes,
+        expires_in_days=payload.expires_in_days,
+    )
+    return ApiKeyCreateResponse(**created)
+
+
+@router.get("/keys", response_model=list[ApiKeyMetadataResponse])
+def list_api_keys_endpoint(
+    include_revoked: bool = False,
+    principal: SecurityPrincipal = Depends(require_scope(ApiScope.ADMIN)),
+) -> list[ApiKeyMetadataResponse]:
+    """List API keys (metadata only — never hashes or raw secrets), scoped by tenant."""
+    effective_tenant = (
+        None
+        if (principal.has_scope(ApiScope.ALL) and principal.tenant_id == "default")
+        else principal.tenant_id
+    )
+    db = _state.get_db()
+    rows = db.list_api_keys(tenant_id=effective_tenant, include_revoked=include_revoked)
+    return [ApiKeyMetadataResponse(**r) for r in rows]
+
+
+@router.delete("/keys/{key_id}")
+def revoke_api_key_endpoint(
+    key_id: str,
+    principal: SecurityPrincipal = Depends(require_scope(ApiScope.ADMIN)),
+) -> dict[str, str]:
+    """Immediately revoke a persisted API key."""
+    effective_tenant = (
+        None
+        if (principal.has_scope(ApiScope.ALL) and principal.tenant_id == "default")
+        else principal.tenant_id
+    )
+    db = _state.get_db()
+    if not db.revoke_api_key(key_id, tenant_id=effective_tenant):
+        raise HTTPException(status_code=404, detail=f"API key '{key_id}' not found")
+    return {"status": "revoked", "key_id": key_id}
+
+
+@router.post("/keys/{key_id}/rotate", response_model=ApiKeyCreateResponse)
+def rotate_api_key_endpoint(
+    key_id: str,
+    expires_in_days: int | None = None,
+    principal: SecurityPrincipal = Depends(require_scope(ApiScope.ADMIN)),
+) -> ApiKeyCreateResponse:
+    """Revoke an existing key and issue a replacement key with the same tenant and scopes."""
+    effective_tenant = (
+        None
+        if (principal.has_scope(ApiScope.ALL) and principal.tenant_id == "default")
+        else principal.tenant_id
+    )
+    rotated = rotate_persisted_api_key(
+        key_id,
+        tenant_id=effective_tenant,
+        expires_in_days=expires_in_days,
+    )
+    if not rotated:
+        raise HTTPException(status_code=404, detail=f"Active API key '{key_id}' not found")
+    return ApiKeyCreateResponse(**rotated)
 
 
 @router.get("/metrics")
@@ -434,13 +564,13 @@ def get_metrics(
         prom_text = generate_prometheus_metrics()
         return Response(content=prom_text, media_type="text/plain; version=0.0.4; charset=utf-8")
 
-    data = _state.get_metrics_data()
     db = _state.get_db()
     effective_tenant = (
         None
         if (principal.has_scope(ApiScope.ALL) and principal.tenant_id == "default")
         else principal.tenant_id
     )
+    data = _state.get_metrics_data(tenant_id=effective_tenant)
     total_runs = len(db.list_runs(limit=10000, tenant_id=effective_tenant))
 
     agents = [
@@ -740,7 +870,7 @@ def _flush_otlp_buffer(
 
 
 # OTLP Router mounted at root level (/v1/traces and /traces)
-otlp_router = APIRouter(dependencies=[Depends(get_current_principal)])
+otlp_router = APIRouter(dependencies=[Depends(get_current_principal), Depends(enforce_rate_limit)])
 
 
 @otlp_router.post("/v1/traces", response_model=OTLPResponse)

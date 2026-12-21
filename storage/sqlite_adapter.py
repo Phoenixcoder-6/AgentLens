@@ -169,3 +169,7 @@ class SQLiteStorageAdapter(BaseStorageAdapter):
     def get_pragmas(self) -> dict[str, Any]:
         """Return active SQLite PRAGMA configuration values."""
         return self.db.get_pragmas()
+
+    def __getattr__(self, name: str) -> Any:
+        """Delegate DatabaseManager-compatible Tier 2 & analysis helpers to `self.db`."""
+        return getattr(self.db, name)
