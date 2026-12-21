@@ -1,0 +1,70 @@
+# syntax=docker/dockerfile:1
+# Multi-stage, non-root production Dockerfile for AgentLens Enterprise (Tier 3)
+
+FROM python:3.12-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /build
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY pyproject.toml README.md ./
+COPY agentlens ./agentlens
+COPY api ./api
+COPY app ./app
+COPY analyzers ./analyzers
+COPY capture ./capture
+COPY config ./config
+COPY dashboard ./dashboard
+COPY diff_engine ./diff_engine
+COPY normalizer ./normalizer
+COPY sample_data ./sample_data
+COPY schema ./schema
+COPY storage ./storage
+
+RUN python -m venv /opt/venv \
+    && /opt/venv/bin/pip install --upgrade pip \
+    && /opt/venv/bin/pip install ".[server,cloud]" redis
+
+FROM python:3.12-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:$PATH" \
+    AGENTLENS_ENV=production \
+    AGENTLENS_AUTH_ENABLED=1 \
+    AGENTLENS_DASHBOARD_AUTH_ENABLED=1 \
+    AGENTLENS_DISABLE_DEMO_USERS=1 \
+    AGENTLENS_RATE_LIMIT_ENABLED=1 \
+    AGENTLENS_AUTO_SEED=0 \
+    AGENTLENS_HOST=0.0.0.0 \
+    AGENTLENS_PORT=8080
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    libpq5 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 agentlens \
+    && useradd --uid 10001 --gid agentlens --create-home --shell /usr/sbin/nologin agentlens
+
+WORKDIR /app
+
+COPY --from=builder /opt/venv /opt/venv
+COPY --from=builder --chown=agentlens:agentlens /build /app
+
+RUN mkdir -p /app/data /app/logs && chown -R agentlens:agentlens /app/data /app/logs
+
+USER agentlens
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS http://localhost:8080/health || exit 1
+
+CMD ["agentlens-cli", "server", "--mode", "dashboard", "--host", "0.0.0.0", "--port", "8080", "--strict-security"]

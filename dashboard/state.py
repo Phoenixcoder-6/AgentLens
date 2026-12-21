@@ -654,16 +654,20 @@ def run_explanation(bundle: AnalysisBundle) -> AnalysisBundle:
 
 def explain_agent_evidence(agent, evidence, bundle):
     """Focused LLM explanation for one agent's extracted evidence metrics."""
-    import os
-
-    from langchain_core.messages import HumanMessage, SystemMessage
-    from langchain_groq import ChatGroq
-
     from config.config_loader import get
+    from config.llm_provider import (
+        PROVIDER_ENV_KEYS,
+        build_chat_model,
+        resolve_llm_provider,
+        resolve_provider_api_key,
+    )
 
-    api_key = os.getenv("GROQ_API_KEY")
-    if not api_key:
-        return "GROQ_API_KEY not set."
+    model_name = str(get("llm", "model") or "openai/gpt-oss-120b")
+    provider = resolve_llm_provider(model_name=model_name)
+    api_key = resolve_provider_api_key(provider)
+    if provider != "ollama" and not api_key:
+        env_var = PROVIDER_ENV_KEYS.get(provider, "AGENTLENS_LLM_API_KEY")
+        return f"{env_var} not set."
 
     is_blamed = bundle and (bundle.primary_agent or "").lower() == agent.lower()
     if bundle:
@@ -695,22 +699,24 @@ def explain_agent_evidence(agent, evidence, bundle):
     )
 
     try:
-        llm = ChatGroq(
-            model=get("llm", "model"),
+        llm = build_chat_model(
+            model_name=model_name,
+            provider=provider,
             temperature=0.0,
             max_tokens=512,
             api_key=api_key,
         )
         resp = llm.invoke(
             [
-                SystemMessage(
-                    content=(
+                {
+                    "role": "system",
+                    "content": (
                         "You are an AI observability analyst. Explain extracted evidence metrics "
                         "for a single agent in a multi-agent research pipeline. "
                         "Be concise, technical, and actionable. Write in flowing prose — no bullet points."
-                    )
-                ),
-                HumanMessage(content=prompt),
+                    ),
+                },
+                {"role": "user", "content": prompt},
             ]
         )
         return str(resp.content)

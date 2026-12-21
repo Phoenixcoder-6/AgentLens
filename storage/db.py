@@ -201,12 +201,28 @@ CREATE TABLE IF NOT EXISTS rate_limit_buckets (
 );
 """
 
+_CREATE_OTLP_SPAN_BUFFER = """
+CREATE TABLE IF NOT EXISTS otlp_span_buffer (
+    buffer_key          TEXT PRIMARY KEY,
+    tenant_id           TEXT NOT NULL DEFAULT 'default',
+    org_id              TEXT NOT NULL DEFAULT 'default',
+    trace_id            TEXT NOT NULL,
+    raw_spans_json      TEXT NOT NULL,
+    resource_attrs_json TEXT NOT NULL,
+    first_seen_ts       REAL NOT NULL,
+    last_updated_ts     REAL NOT NULL,
+    batch_count         INTEGER NOT NULL DEFAULT 1
+);
+"""
+
 _CREATE_TIER2_INDICES = [
     "CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);",
     "CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant_id, revoked_at);",
     "CREATE INDEX IF NOT EXISTS idx_analysis_jobs_tenant_created ON analysis_jobs(tenant_id, created_at DESC);",
     "CREATE INDEX IF NOT EXISTS idx_analysis_jobs_run_id ON analysis_jobs(run_id);",
     "CREATE INDEX IF NOT EXISTS idx_rate_limit_reset ON rate_limit_buckets(reset_at);",
+    "CREATE INDEX IF NOT EXISTS idx_otlp_buffer_updated ON otlp_span_buffer(last_updated_ts);",
+    "CREATE INDEX IF NOT EXISTS idx_otlp_buffer_tenant ON otlp_span_buffer(tenant_id, trace_id);",
 ]
 
 _ALL_DDL = [
@@ -219,6 +235,7 @@ _ALL_DDL = [
     _CREATE_API_KEYS,
     _CREATE_ANALYSIS_JOBS,
     _CREATE_RATE_LIMIT_BUCKETS,
+    _CREATE_OTLP_SPAN_BUFFER,
     *_CREATE_RULE_MATCHES_IDX,
     *_CREATE_SECONDARY_INDICES,
     *_CREATE_TIER2_INDICES,
@@ -1515,6 +1532,165 @@ class DatabaseManager:
         """Clear all rate limit buckets (primarily for test resets)."""
         with self.connection() as conn:
             conn.execute("DELETE FROM rate_limit_buckets")
+
+    # -- Distributed OTLP Span Buffer (Tier 3) ---------------------------------
+
+    def upsert_otlp_buffer(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str,
+        org_id: str,
+        spans: list[dict[str, Any]],
+        resource_attrs: dict[str, Any],
+        now_ts: float,
+    ) -> None:
+        """Append incoming OTLP spans into a shared SQL buffer row."""
+        bkey = f"{tenant_id}::{trace_id}"
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT raw_spans_json, resource_attrs_json, first_seen_ts, batch_count "
+                "FROM otlp_span_buffer WHERE buffer_key = ?",
+                (bkey,),
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    """
+                    INSERT INTO otlp_span_buffer
+                        (buffer_key, tenant_id, org_id, trace_id, raw_spans_json,
+                         resource_attrs_json, first_seen_ts, last_updated_ts, batch_count)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    """,
+                    (
+                        bkey,
+                        tenant_id,
+                        org_id,
+                        trace_id,
+                        json.dumps(spans),
+                        json.dumps(resource_attrs),
+                        now_ts,
+                        now_ts,
+                    ),
+                )
+            else:
+                merged_spans = json.loads(row["raw_spans_json"] or "[]")
+                merged_spans.extend(spans)
+                merged_attrs = json.loads(row["resource_attrs_json"] or "{}")
+                for k, v in resource_attrs.items():
+                    if k not in merged_attrs or not merged_attrs[k]:
+                        merged_attrs[k] = v
+                conn.execute(
+                    """
+                    UPDATE otlp_span_buffer
+                    SET raw_spans_json = ?, resource_attrs_json = ?,
+                        last_updated_ts = ?, batch_count = ?
+                    WHERE buffer_key = ?
+                    """,
+                    (
+                        json.dumps(merged_spans),
+                        json.dumps(merged_attrs),
+                        now_ts,
+                        int(row["batch_count"]) + 1,
+                        bkey,
+                    ),
+                )
+
+    def has_otlp_buffer(self, tenant_id: str, trace_id: str) -> bool:
+        """Return True if a buffered OTLP trace exists in SQL."""
+        bkey = f"{tenant_id}::{trace_id}"
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM otlp_span_buffer WHERE buffer_key = ?",
+                (bkey,),
+            ).fetchone()
+        return row is not None
+
+    @staticmethod
+    def _decode_otlp_buffer_row(row: Any) -> dict[str, Any]:
+        return {
+            "trace_id": str(row["trace_id"]),
+            "tenant_id": str(row["tenant_id"]),
+            "org_id": str(row["org_id"]),
+            "raw_spans": json.loads(row["raw_spans_json"] or "[]"),
+            "resource_attrs": json.loads(row["resource_attrs_json"] or "{}"),
+            "first_seen_ts": float(row["first_seen_ts"]),
+            "last_updated_ts": float(row["last_updated_ts"]),
+            "batch_count": int(row["batch_count"]),
+        }
+
+    def pop_otlp_buffer(self, tenant_id: str, trace_id: str) -> dict[str, Any] | None:
+        """Atomically fetch and remove a buffered OTLP trace."""
+        bkey = f"{tenant_id}::{trace_id}"
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM otlp_span_buffer WHERE buffer_key = ?",
+                (bkey,),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute("DELETE FROM otlp_span_buffer WHERE buffer_key = ?", (bkey,))
+        return self._decode_otlp_buffer_row(row)
+
+    def pop_expired_otlp_buffers(self, cutoff_ts: float) -> list[dict[str, Any]]:
+        """Atomically pop all buffered OTLP traces whose last_updated_ts <= cutoff_ts."""
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM otlp_span_buffer WHERE last_updated_ts <= ?",
+                (cutoff_ts,),
+            ).fetchall()
+            if rows:
+                conn.execute(
+                    "DELETE FROM otlp_span_buffer WHERE last_updated_ts <= ?",
+                    (cutoff_ts,),
+                )
+        return [self._decode_otlp_buffer_row(r) for r in rows]
+
+    def pop_all_otlp_buffers(self, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        """Pop all buffered OTLP traces, optionally filtered by tenant_id."""
+        with self.connection() as conn:
+            if tenant_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM otlp_span_buffer WHERE tenant_id = ?",
+                    (tenant_id,),
+                ).fetchall()
+                if rows:
+                    conn.execute(
+                        "DELETE FROM otlp_span_buffer WHERE tenant_id = ?",
+                        (tenant_id,),
+                    )
+            else:
+                rows = conn.execute("SELECT * FROM otlp_span_buffer").fetchall()
+                if rows:
+                    conn.execute("DELETE FROM otlp_span_buffer")
+        return [self._decode_otlp_buffer_row(r) for r in rows]
+
+    def count_otlp_buffers(
+        self,
+        tenant_id: str | None = None,
+        trace_id: str | None = None,
+    ) -> tuple[int, int]:
+        """Return (pending_trace_count, pending_span_count)."""
+        with self.connection() as conn:
+            if trace_id is not None:
+                bkey = f"{tenant_id or 'default'}::{trace_id}"
+                rows = conn.execute(
+                    "SELECT raw_spans_json FROM otlp_span_buffer WHERE buffer_key = ?",
+                    (bkey,),
+                ).fetchall()
+            elif tenant_id is not None:
+                rows = conn.execute(
+                    "SELECT raw_spans_json FROM otlp_span_buffer WHERE tenant_id = ?",
+                    (tenant_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT raw_spans_json FROM otlp_span_buffer").fetchall()
+        span_total = sum(len(json.loads(r["raw_spans_json"] or "[]")) for r in rows)
+        return len(rows), span_total
+
+    def clear_otlp_buffers(self) -> None:
+        """Clear all buffered OTLP traces."""
+        with self.connection() as conn:
+            conn.execute("DELETE FROM otlp_span_buffer")
 
     # -- Utility ---------------------------------------------------------------
 

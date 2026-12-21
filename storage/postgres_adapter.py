@@ -195,6 +195,20 @@ CREATE TABLE IF NOT EXISTS rate_limit_buckets (
 );
 """.strip()
 
+PG_CREATE_OTLP_SPAN_BUFFER = """
+CREATE TABLE IF NOT EXISTS otlp_span_buffer (
+    buffer_key          TEXT PRIMARY KEY,
+    tenant_id           TEXT NOT NULL DEFAULT 'default',
+    org_id              TEXT NOT NULL DEFAULT 'default',
+    trace_id            TEXT NOT NULL,
+    raw_spans_json      JSONB NOT NULL,
+    resource_attrs_json JSONB NOT NULL,
+    first_seen_ts       DOUBLE PRECISION NOT NULL,
+    last_updated_ts     DOUBLE PRECISION NOT NULL,
+    batch_count         INTEGER NOT NULL DEFAULT 1
+);
+""".strip()
+
 PG_INDICES = [
     "CREATE INDEX IF NOT EXISTS idx_pg_steps_run_step ON steps(run_id, step);",
     "CREATE INDEX IF NOT EXISTS idx_pg_metrics_run_step ON metrics(run_id, step);",
@@ -211,9 +225,19 @@ PG_INDICES = [
     "CREATE INDEX IF NOT EXISTS idx_pg_analysis_jobs_tenant_created ON analysis_jobs(tenant_id, created_at DESC);",
     "CREATE INDEX IF NOT EXISTS idx_pg_analysis_jobs_run_id ON analysis_jobs(run_id);",
     "CREATE INDEX IF NOT EXISTS idx_pg_rate_limit_reset ON rate_limit_buckets(reset_at);",
+    "CREATE INDEX IF NOT EXISTS idx_pg_otlp_buffer_updated ON otlp_span_buffer(last_updated_ts);",
+    "CREATE INDEX IF NOT EXISTS idx_pg_otlp_buffer_tenant ON otlp_span_buffer(tenant_id, trace_id);",
 ]
 
-PG_RLS_TABLES = ("runs", "steps", "analysis", "metrics", "api_keys", "analysis_jobs")
+PG_RLS_TABLES = (
+    "runs",
+    "steps",
+    "analysis",
+    "metrics",
+    "api_keys",
+    "analysis_jobs",
+    "otlp_span_buffer",
+)
 
 PG_RLS_STATEMENTS = [
     stmt
@@ -239,6 +263,7 @@ PG_ALL_DDL = [
     PG_CREATE_API_KEYS,
     PG_CREATE_ANALYSIS_JOBS,
     PG_CREATE_RATE_LIMIT_BUCKETS,
+    PG_CREATE_OTLP_SPAN_BUFFER,
     *PG_INDICES,
 ]
 
@@ -255,6 +280,7 @@ class _MockPostgresStore:
         self.api_keys: dict[str, dict[str, Any]] = {}
         self.analysis_jobs: dict[str, dict[str, Any]] = {}
         self.rate_limit_buckets: dict[str, tuple[int, float]] = {}
+        self.otlp_span_buffer: dict[str, dict[str, Any]] = {}
         self.current_session_tenant: str | None = None
         self.initialized: bool = False
 
@@ -267,6 +293,7 @@ class _MockPostgresStore:
         self.api_keys.clear()
         self.analysis_jobs.clear()
         self.rate_limit_buckets.clear()
+        self.otlp_span_buffer.clear()
         self.current_session_tenant = None
         self.initialized = False
 
@@ -1760,6 +1787,230 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
             self._live_conn = self._connect_with_retry()
         with self._live_conn.cursor() as cur:
             cur.execute("DELETE FROM rate_limit_buckets;")
+        self._live_conn.commit()
+
+    # ── Distributed OTLP Span Buffer (Tier 3) ────────────────────────────────
+
+    def upsert_otlp_buffer(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str,
+        org_id: str,
+        spans: list[dict[str, Any]],
+        resource_attrs: dict[str, Any],
+        now_ts: float,
+    ) -> None:
+        """Append incoming OTLP spans into a shared PostgreSQL buffer row."""
+        bkey = f"{tenant_id}::{trace_id}"
+        if self.mock_mode:
+            existing = self._mock_store.otlp_span_buffer.get(bkey)
+            if existing is None:
+                self._mock_store.otlp_span_buffer[bkey] = {
+                    "trace_id": trace_id,
+                    "tenant_id": tenant_id,
+                    "org_id": org_id,
+                    "raw_spans": list(spans),
+                    "resource_attrs": dict(resource_attrs),
+                    "first_seen_ts": now_ts,
+                    "last_updated_ts": now_ts,
+                    "batch_count": 1,
+                }
+            else:
+                existing["raw_spans"].extend(spans)
+                for k, v in resource_attrs.items():
+                    if k not in existing["resource_attrs"] or not existing["resource_attrs"][k]:
+                        existing["resource_attrs"][k] = v
+                existing["last_updated_ts"] = now_ts
+                existing["batch_count"] = int(existing["batch_count"]) + 1
+            return
+
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        with self._live_conn.cursor() as cur:
+            cur.execute(
+                "SELECT raw_spans_json, resource_attrs_json, batch_count FROM otlp_span_buffer WHERE buffer_key = %s FOR UPDATE;",
+                (bkey,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                cur.execute(
+                    """
+                    INSERT INTO otlp_span_buffer
+                        (buffer_key, tenant_id, org_id, trace_id, raw_spans_json,
+                         resource_attrs_json, first_seen_ts, last_updated_ts, batch_count)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1);
+                    """,
+                    (
+                        bkey,
+                        tenant_id,
+                        org_id,
+                        trace_id,
+                        json.dumps(spans),
+                        json.dumps(resource_attrs),
+                        now_ts,
+                        now_ts,
+                    ),
+                )
+            else:
+                merged_spans = row[0] if isinstance(row[0], list) else json.loads(str(row[0]))
+                merged_spans.extend(spans)
+                merged_attrs = row[1] if isinstance(row[1], dict) else json.loads(str(row[1]))
+                for k, v in resource_attrs.items():
+                    if k not in merged_attrs or not merged_attrs[k]:
+                        merged_attrs[k] = v
+                cur.execute(
+                    """
+                    UPDATE otlp_span_buffer
+                    SET raw_spans_json = %s, resource_attrs_json = %s,
+                        last_updated_ts = %s, batch_count = %s
+                    WHERE buffer_key = %s;
+                    """,
+                    (
+                        json.dumps(merged_spans),
+                        json.dumps(merged_attrs),
+                        now_ts,
+                        int(row[2]) + 1,
+                        bkey,
+                    ),
+                )
+        self._live_conn.commit()
+
+    def has_otlp_buffer(self, tenant_id: str, trace_id: str) -> bool:
+        """Return True if a buffered OTLP trace exists."""
+        bkey = f"{tenant_id}::{trace_id}"
+        if self.mock_mode:
+            return bkey in self._mock_store.otlp_span_buffer
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        with self._live_conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM otlp_span_buffer WHERE buffer_key = %s;", (bkey,))
+            return cur.fetchone() is not None
+
+    @staticmethod
+    def _decode_pg_otlp_row(row: dict[str, Any]) -> dict[str, Any]:
+        spans = row["raw_spans_json"]
+        attrs = row["resource_attrs_json"]
+        return {
+            "trace_id": str(row["trace_id"]),
+            "tenant_id": str(row["tenant_id"]),
+            "org_id": str(row["org_id"]),
+            "raw_spans": spans if isinstance(spans, list) else json.loads(str(spans)),
+            "resource_attrs": attrs if isinstance(attrs, dict) else json.loads(str(attrs)),
+            "first_seen_ts": float(row["first_seen_ts"]),
+            "last_updated_ts": float(row["last_updated_ts"]),
+            "batch_count": int(row["batch_count"]),
+        }
+
+    def pop_otlp_buffer(self, tenant_id: str, trace_id: str) -> dict[str, Any] | None:
+        """Atomically fetch and remove a buffered OTLP trace."""
+        bkey = f"{tenant_id}::{trace_id}"
+        if self.mock_mode:
+            rec = self._mock_store.otlp_span_buffer.pop(bkey, None)
+            return dict(rec) if rec else None
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        with self._live_conn.cursor() as cur:
+            cur.execute("DELETE FROM otlp_span_buffer WHERE buffer_key = %s RETURNING *;", (bkey,))
+            row = cur.fetchone()
+            if not row:
+                self._live_conn.commit()
+                return None
+            colnames = [desc[0] for desc in cur.description]
+        self._live_conn.commit()
+        return self._decode_pg_otlp_row(dict(zip(colnames, row, strict=False)))
+
+    def pop_expired_otlp_buffers(self, cutoff_ts: float) -> list[dict[str, Any]]:
+        """Atomically pop all buffered OTLP traces whose last_updated_ts <= cutoff_ts."""
+        if self.mock_mode:
+            keys = [
+                k
+                for k, v in self._mock_store.otlp_span_buffer.items()
+                if float(v["last_updated_ts"]) <= cutoff_ts
+            ]
+            return [dict(self._mock_store.otlp_span_buffer.pop(k)) for k in keys]
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        with self._live_conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM otlp_span_buffer WHERE last_updated_ts <= %s RETURNING *;",
+                (cutoff_ts,),
+            )
+            rows = cur.fetchall()
+            colnames = [desc[0] for desc in cur.description] if rows else []
+        self._live_conn.commit()
+        return [self._decode_pg_otlp_row(dict(zip(colnames, r, strict=False))) for r in rows]
+
+    def pop_all_otlp_buffers(self, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        """Pop all buffered OTLP traces, optionally filtered by tenant_id."""
+        if self.mock_mode:
+            keys = [
+                k
+                for k, v in self._mock_store.otlp_span_buffer.items()
+                if tenant_id is None or v.get("tenant_id") == tenant_id
+            ]
+            return [dict(self._mock_store.otlp_span_buffer.pop(k)) for k in keys]
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        with self._live_conn.cursor() as cur:
+            if tenant_id is not None:
+                cur.execute(
+                    "DELETE FROM otlp_span_buffer WHERE tenant_id = %s RETURNING *;",
+                    (tenant_id,),
+                )
+            else:
+                cur.execute("DELETE FROM otlp_span_buffer RETURNING *;")
+            rows = cur.fetchall()
+            colnames = [desc[0] for desc in cur.description] if rows else []
+        self._live_conn.commit()
+        return [self._decode_pg_otlp_row(dict(zip(colnames, r, strict=False))) for r in rows]
+
+    def count_otlp_buffers(
+        self,
+        tenant_id: str | None = None,
+        trace_id: str | None = None,
+    ) -> tuple[int, int]:
+        """Return (pending_trace_count, pending_span_count)."""
+        if self.mock_mode:
+            if trace_id is not None:
+                rec = self._mock_store.otlp_span_buffer.get(f"{tenant_id or 'default'}::{trace_id}")
+                return (1, len(rec["raw_spans"])) if rec else (0, 0)
+            recs = [
+                v
+                for v in self._mock_store.otlp_span_buffer.values()
+                if tenant_id is None or v.get("tenant_id") == tenant_id
+            ]
+            return len(recs), sum(len(r["raw_spans"]) for r in recs)
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        with self._live_conn.cursor() as cur:
+            if trace_id is not None:
+                bkey = f"{tenant_id or 'default'}::{trace_id}"
+                cur.execute(
+                    "SELECT raw_spans_json FROM otlp_span_buffer WHERE buffer_key = %s;", (bkey,)
+                )
+            elif tenant_id is not None:
+                cur.execute(
+                    "SELECT raw_spans_json FROM otlp_span_buffer WHERE tenant_id = %s;",
+                    (tenant_id,),
+                )
+            else:
+                cur.execute("SELECT raw_spans_json FROM otlp_span_buffer;")
+            rows = cur.fetchall()
+        total_spans = sum(
+            len(r[0] if isinstance(r[0], list) else json.loads(str(r[0]))) for r in rows
+        )
+        return len(rows), total_spans
+
+    def clear_otlp_buffers(self) -> None:
+        """Clear all buffered OTLP traces."""
+        if self.mock_mode:
+            self._mock_store.otlp_span_buffer.clear()
+            return
+        if self._live_conn is None:
+            self._live_conn = self._connect_with_retry()
+        with self._live_conn.cursor() as cur:
+            cur.execute("DELETE FROM otlp_span_buffer;")
         self._live_conn.commit()
 
     def table_counts(self) -> dict[str, int]:

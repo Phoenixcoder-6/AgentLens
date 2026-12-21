@@ -6,8 +6,9 @@
 # LLM Provider
 # ─────────────────────────────────────────────
 llm:
-  provider: "groq"                          # groq | openai | local
-  model: "openai/gpt-oss-120b"              # Groq primary model ID
+  provider: "groq"                          # groq | openai | anthropic | ollama | auto
+  base_url: ""                              # Optional custom base URL (Azure/vLLM/OpenRouter/Ollama)
+  model: "openai/gpt-oss-120b"              # Primary model ID
   primary_model: "openai/gpt-oss-120b"      # Alias for primary model ID (Day 40)
   fallback_model: "openai/gpt-oss-20b"      # Groq fallback model ID if primary fails
   temperature: 0.0                          # Deterministic output for extraction
@@ -272,6 +273,7 @@ deployment:
 # OTLP In-Flight Span Aggregator (Day 78)
 # ─────────────────────────────────────────────
 otlp:
+  buffer_backend: "memory"                 # "memory" | "sql" | "redis" (Tier 3 distributed stitching)
   buffer_timeout_sec: 2.0                  # Inactivity timeout before stitching buffered spans
   max_buffered_traces: 1000                # Max concurrent in-flight traces in aggregator buffer
 

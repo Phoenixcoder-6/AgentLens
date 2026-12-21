@@ -1,0 +1,38 @@
+groups:
+  - name: agentlens.sre.alerts
+    rules:
+      - alert: AgentLensQueueSaturated
+        expr: agentlens_queue_depth > 4250
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "AgentLens ingestion queue is above 85% high watermark"
+          description: "Ingestion queue depth has remained above 4250 spans for 2 minutes; scale pods or check DB write latency."
+
+      - alert: AgentLensDroppedSpansDetected
+        expr: increase(agentlens_dropped_spans_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "AgentLens dropped incoming telemetry spans"
+          description: "Spans were dropped over the last 5 minutes despite WAL overflow spooling."
+
+      - alert: AgentLensHighAnalysisFailureRate
+        expr: rate(agentlens_failed_jobs_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated background analysis job failure rate"
+          description: "Analysis worker pool failure rate exceeded 0.1 jobs/sec over 5 minutes."
+
+      - alert: AgentLensHighCriticalIncidentRate
+        expr: increase(agentlens_verdicts_total{priority=~"P1|P2"}[15m]) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Spike in P1/P2 multi-agent pipeline failures"
+          description: "More than 10 P1/P2 failure verdicts were attributed in the past 15 minutes."

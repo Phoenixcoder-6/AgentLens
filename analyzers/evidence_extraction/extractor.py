@@ -284,16 +284,25 @@ class EvidenceExtractor:
             self._build_llm(str(self._fallback_model_name)) if self._fallback_model_name else None
         )
 
-    def _build_llm(self, model_name: str) -> ChatGroq:
-        """Build an LLM in JSON mode. max_tokens pulled from config."""
+    def _build_llm(self, model_name: str) -> Any:
+        """Build an LLM client via the pluggable multi-provider factory (Groq/OpenAI/Anthropic/Ollama)."""
         from dotenv import load_dotenv
+
+        from config.llm_provider import build_chat_model, resolve_llm_provider
 
         load_dotenv()
 
         max_tokens = int(get("llm", "extraction_max_tokens", 1024))
-
-        return ChatGroq(
-            model=model_name,
+        provider = resolve_llm_provider(model_name=model_name)
+        if provider == "groq":
+            return ChatGroq(
+                model=model_name,
+                temperature=self._temperature,
+                max_tokens=max_tokens,
+            )
+        return build_chat_model(
+            model_name=model_name,
+            provider=provider,
             temperature=self._temperature,
             max_tokens=max_tokens,
         )

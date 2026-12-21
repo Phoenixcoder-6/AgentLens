@@ -602,23 +602,13 @@ health_router = APIRouter()
 
 def _check_llm_reachability() -> str:
     """
-    Lightweight readiness check for the LLM subsystem (Day 44).
-    Verifies LLM configuration and driver availability without burning API tokens
-    on every 30s container healthcheck poll.
+    Lightweight readiness check for the configured LLM subsystem (Day 44 & Tier 3).
+    Verifies LLM provider configuration and client availability without burning API tokens.
     """
-    import os
-
-    if os.getenv("AGENTLENS_FORCE_LLM_UNREACHABLE") == "1":
-        return "unreachable"
     try:
-        from config.config_loader import get as cfg_get
+        from config.llm_provider import check_llm_provider_health
 
-        model_name = cfg_get("llm", "model")
-        if not model_name:
-            return "unreachable"
-        import langchain_groq  # noqa: F401
-
-        return "reachable"
+        return str(check_llm_provider_health().get("status", "unreachable"))
     except Exception:
         return "unreachable"
 

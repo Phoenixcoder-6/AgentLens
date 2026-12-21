@@ -150,15 +150,27 @@ class LLMExplainer:
             self._build_llm(str(self._fallback_model_name)) if self._fallback_model_name else None
         )
 
-    def _build_llm(self, model_name: str) -> ChatGroq:
-        api_key = os.getenv("GROQ_API_KEY")
-        if not api_key:
-            raise OSError("GROQ_API_KEY not found. Copy .env.example to .env and set your key.")
-        return ChatGroq(
-            model=model_name,
+    def _build_llm(self, model_name: str) -> Any:
+        from config.llm_provider import build_chat_model, resolve_llm_provider
+
+        max_tokens = int(get("llm", "explanation_max_tokens", 1024))
+        provider = resolve_llm_provider(model_name=model_name)
+        if provider == "groq":
+            api_key = os.getenv("GROQ_API_KEY")
+            if not api_key:
+                raise OSError("GROQ_API_KEY not found. Copy .env.example to .env and set your key.")
+            return ChatGroq(
+                model=model_name,
+                temperature=0.0,
+                max_tokens=max_tokens,
+                api_key=SecretStr(api_key),
+            )
+        return build_chat_model(
+            model_name=model_name,
+            provider=provider,
             temperature=0.0,
-            max_tokens=int(get("llm", "explanation_max_tokens", 1024)),
-            api_key=SecretStr(api_key),
+            max_tokens=max_tokens,
+            require_api_key=(provider != "ollama"),
         )
 
     def explain(self, bundle: AnalysisBundle) -> AnalysisBundle:
