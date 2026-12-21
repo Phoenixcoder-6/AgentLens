@@ -136,7 +136,7 @@ class WorkflowValidator(Analyzer):
         evidence.extend(self._validate_structural_dag(trace))
 
         # 2. Expected topology validation via Kahn's topological sort & reachability
-        topo = self._explicit_topology or get_topology()
+        topo = self._explicit_topology or get_topology(workflow=trace.workflow)
         if self._should_apply_topology(trace, topo, has_cycles, has_parallel_fork):
             evidence.extend(self._validate_against_topology(trace, topo))
 
@@ -181,9 +181,9 @@ class WorkflowValidator(Analyzer):
         topo_agents = set(topo.required_agent_order())
         executed_agents = {step.agent for step in trace.steps}
 
-        if (has_cycles or has_parallel_fork) and not executed_agents.issubset(topo_agents):
+        if not executed_agents.intersection(topo_agents):
             return False
-        if not executed_agents.intersection(topo_agents) and (has_cycles or has_parallel_fork):
+        if (has_cycles or has_parallel_fork) and not executed_agents.issubset(topo_agents):
             return False
 
         return True

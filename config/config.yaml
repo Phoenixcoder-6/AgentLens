@@ -244,5 +244,43 @@ otlp:
   buffer_timeout_sec: 2.0                  # Inactivity timeout before stitching buffered spans
   max_buffered_traces: 1000                # Max concurrent in-flight traces in aggregator buffer
 
+# ─────────────────────────────────────────────
+# Per-Workflow Pipeline Topologies (Multi-Flow Support)
+# Keyed by `trace.workflow`. Falls back to `pipeline:` above or
+# auto-inferred `@trace_agent(role=...)` span attributes.
+# ─────────────────────────────────────────────
+pipelines:
+  research_report_pipeline:
+    agents:
+      - id: "researcher"
+        role: "information_gatherer"
+      - id: "writer"
+        role: "synthesizer"
+        receives_from: "researcher"
+      - id: "verifier"
+        role: "quality_checker"
+        receives_from: "writer"
+  code_review_pipeline:
+    agents:
+      - id: "planner"
+        role: "information_gatherer"
+      - id: "coder"
+        role: "synthesizer"
+        receives_from: "planner"
+      - id: "reviewer"
+        role: "quality_checker"
+        receives_from: "coder"
+  support_triage_pipeline:
+    agents:
+      - id: "kb_retriever"
+        role: "information_gatherer"
+      - id: "responder"
+        role: "synthesizer"
+        receives_from: "kb_retriever"
+      - id: "qa_auditor"
+        role: "quality_checker"
+        receives_from: "responder"
+
+
 
 

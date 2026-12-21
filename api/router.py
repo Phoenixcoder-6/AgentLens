@@ -783,7 +783,30 @@ def ingest_otlp_traces_api(
     flush: bool = False,
     principal: SecurityPrincipal = Depends(require_scope(ApiScope.TRACES_WRITE)),
 ) -> OTLPResponse:
-    """Namespaced /api/v1/traces endpoint."""
+    """
+    Unified trace ingestion endpoint supporting both:
+      1. Native AgentLens thin-client `RunTrace` JSON payloads (`run_id` + `steps`)
+      2. OpenTelemetry OTLP JSON payloads (`resourceSpans`)
+    """
+    if "resourceSpans" not in payload and ("run_id" in payload and "steps" in payload):
+        from schema.models import RunTrace
+
+        try:
+            rt = RunTrace.model_validate(payload)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid RunTrace payload: {exc}") from exc
+
+        saved_run_ids = _persist_otlp_run_traces(
+            [rt],
+            tenant_id=principal.tenant_id if principal else "default",
+            org_id=principal.org_id if principal else "default",
+            evaluate=evaluate,
+        )
+        return OTLPResponse(
+            traces_ingested=len(saved_run_ids),
+            run_ids=saved_run_ids,
+        )
+
     return _process_otlp_ingestion(
         payload,
         evaluate=evaluate,

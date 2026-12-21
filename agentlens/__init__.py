@@ -209,20 +209,25 @@ def init(
     async_logging: bool = True,
     endpoint: str | None = None,
     api_key: str | None = None,
+    tenant_id: str | None = None,
+    local_persist: bool | None = None,
 ) -> None:
     """
     Initialize global AgentLens SDK configuration.
 
-    Supports both thin-client remote ingestion (`endpoint`, `api_key`) with zero
-    server dependencies and local SQLite persistence (`db_path` / `storage_path`).
+    Supports both thin-client remote ingestion (`endpoint`, `api_key`, `tenant_id`,
+    `local_persist=False`) with zero server dependencies and local SQLite persistence
+    (`db_path` / `storage_path`).
 
     Args:
         storage_path: Path to database file or directory.
         db_path: Explicit SQLite database path.
         auto_evaluate: Automatically run Arbiter analysis when trace_run completes.
         async_logging: Enable non-blocking asynchronous trace telemetry ingestion.
-        endpoint: Optional remote AgentLens API endpoint URL for thin-client shipping.
+        endpoint: Optional remote AgentLens API endpoint URL for thin-client HTTP shipping.
         api_key: Optional scoped API key for remote ingestion.
+        tenant_id: Optional default tenant_id stamped onto captured traces.
+        local_persist: Set False to disable local disk/SQLite writes when shipping remotely.
     """
     import os
 
@@ -243,13 +248,22 @@ def init(
         os.environ["AGENTLENS_API_KEY"] = api_key
         _SDK_CONFIG["api_key"] = api_key
 
+    if tenant_id:
+        os.environ["AGENTLENS_TENANT_ID"] = tenant_id
+        _SDK_CONFIG["tenant_id"] = tenant_id
+
+    if local_persist is not None:
+        os.environ["AGENTLENS_LOCAL_PERSIST"] = "1" if local_persist else "0"
+        _SDK_CONFIG["local_persist"] = local_persist
+
     _SDK_CONFIG["auto_evaluate"] = auto_evaluate
     _SDK_CONFIG["initialized"] = True
     logger.info(
-        "AgentLens SDK v%s initialized (storage=%s, endpoint=%s)",
+        "AgentLens SDK v%s initialized (storage=%s, endpoint=%s, tenant=%s)",
         __version__,
         target_path,
         endpoint,
+        tenant_id,
     )
 
 
@@ -284,26 +298,37 @@ def evaluate_run(
     trace: RunTrace | str | None = None,
     *,
     db_path: str | Path | None = None,
+    topology: Any | None = None,
+    include_causal: bool = False,
 ) -> AnalysisBundle:
     """
-    Evaluate an agent trace using the Arbiter and deterministic RuleEngine.
+    Evaluate an agent trace using the full deterministic 6-analyzer pipeline and Arbiter:
+      1. GroundTruthValidator (P1)
+      2. RuleEngine (P2 — execution, hallucination, NLI contradiction)
+      3. InformationLossRule (P3 — source/entity drops)
+      4. WorkflowValidator (P3 — DAG ordering, cycles, oscillations)
+      5. ConsistencyValidator (P2 — verifier passthrough & claim drift)
+      6. StatisticalDetector (P4 — latency/token Z-score outliers when DB history exists)
 
     Args:
         trace: RunTrace instance, run_id string, or None (evaluates active trace).
         db_path: Optional path to SQLite database when loading by run_id string.
+        topology: Optional explicit `PipelineTopology` override for WorkflowValidator.
+        include_causal: If True, also compute and attach `blast_radius` and `remediation_patch`.
 
     Returns:
         AnalysisBundle containing the primary root cause, priority level, and primary agent.
     """
     trace_to_evaluate: RunTrace | None = None
+    active_db: Any | None = None
 
     if isinstance(trace, RunTrace):
         trace_to_evaluate = trace
     elif isinstance(trace, str):
         from storage.db import DatabaseManager
 
-        db = DatabaseManager(db_path=Path(db_path)) if db_path else DatabaseManager()
-        run_row = db.get_run(trace)
+        active_db = DatabaseManager(db_path=Path(db_path)) if db_path else DatabaseManager()
+        run_row = active_db.get_run(trace, hydrate_blobs=True)
         if not run_row:
             raise ValueError(f"Run ID '{trace}' not found in database.")
         raw_json = run_row.get("trace_json")
@@ -317,12 +342,77 @@ def evaluate_run(
         raise ValueError("No trace provided and no active trace session found.")
 
     from analyzers.arbiter import Arbiter
+    from analyzers.detection.consistency_validator import ConsistencyValidator
+    from analyzers.detection.ground_truth import GroundTruthValidator
+    from analyzers.detection.information_loss import InformationLossRule
     from analyzers.detection.rule_engine import RuleEngine
+    from analyzers.detection.workflow_validator import WorkflowValidator
 
-    rule_engine = RuleEngine()
-    analysis_res = rule_engine.analyze(trace_to_evaluate)
+    all_evidence: list[Any] = []
+
+    # 1. Ground Truth (P1)
+    gt_res = GroundTruthValidator().analyze(trace_to_evaluate)
+    if not gt_res.skipped:
+        all_evidence.extend(gt_res.evidence)
+
+    # 2. Rule Engine (P2)
+    rule_res = RuleEngine().analyze(trace_to_evaluate)
+    if not rule_res.skipped:
+        all_evidence.extend(rule_res.evidence)
+
+    # 3. Information Loss (P3)
+    il_res = InformationLossRule().analyze(trace_to_evaluate)
+    if not il_res.skipped:
+        all_evidence.extend(il_res.evidence)
+
+    # 4. Workflow Validator (P3)
+    wf_res = WorkflowValidator(topology=topology).analyze(trace_to_evaluate)
+    if not wf_res.skipped:
+        all_evidence.extend(wf_res.evidence)
+
+    # 5. Consistency Validator (P2)
+    cv_res = ConsistencyValidator().analyze(trace_to_evaluate)
+    if not cv_res.skipped:
+        all_evidence.extend(cv_res.evidence)
+
+    # 6. Statistical Detector (P4 — when DB is explicitly provided or loaded by run_id)
+    if active_db is None and db_path is not None:
+        try:
+            from storage.db import DatabaseManager
+
+            active_db = DatabaseManager(db_path=Path(db_path))
+        except Exception:
+            active_db = None
+
+    if active_db is not None:
+        try:
+            from analyzers.detection.statistical_detector import StatisticalDetector
+
+            stat_report = StatisticalDetector(active_db).analyze_run(trace_to_evaluate.run_id)
+            if stat_report.anomalies:
+                all_evidence.extend(stat_report.anomalies)
+        except Exception:
+            pass
+
     arbiter = Arbiter()
-    bundle = arbiter.run(run_id=trace_to_evaluate.run_id, evidence=analysis_res.evidence)
+    bundle = arbiter.run(run_id=trace_to_evaluate.run_id, evidence=all_evidence)
+
+    if include_causal:
+        try:
+            from analyzers.causal.blast_radius import BlastRadiusCalculator
+            from analyzers.causal.fault_tree import CausalGraphEngine
+            from analyzers.remediation.prompt_fixer import PromptFixer
+
+            cg = CausalGraphEngine().build_graph(trace_to_evaluate, bundle)
+            bundle.blast_radius = BlastRadiusCalculator().calculate(
+                trace_to_evaluate, causal_graph=cg, analysis_bundle=bundle
+            )
+            bundle.remediation_patch = PromptFixer(db=active_db).generate_patch(
+                trace_to_evaluate, analysis_bundle=bundle, causal_graph=cg
+            )
+        except Exception:
+            pass
+
     return bundle
 
 

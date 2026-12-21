@@ -207,7 +207,7 @@ class InformationLossRule(Analyzer):
         from analyzers.detection.rule_engine import _prestructured_evidence
         from config.topology import ROLE_GATHERER, ROLE_SYNTHESIZER, get_topology
 
-        topo = get_topology()
+        topo = get_topology(workflow=trace.workflow, trace=trace, infer_from_trace=True)
         synth_step = topo.find_step_for_role(trace.steps, ROLE_SYNTHESIZER)
         upstream_step = topo.find_upstream_step(trace.steps, synth_step) or topo.find_step_for_role(
             trace.steps, ROLE_GATHERER

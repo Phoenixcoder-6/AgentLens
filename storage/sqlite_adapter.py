@@ -72,9 +72,21 @@ class SQLiteStorageAdapter(BaseStorageAdapter):
         """
         self.writer.write_run(run=run, trace_json=trace_json, trace_path=trace_path)
 
-    def get_run(self, run_id: str, tenant_id: str | None = None) -> dict[str, Any] | None:
-        """Fetch a single run by run_id, optionally scoped by tenant_id."""
-        return self.db.get_run(run_id, tenant_id=tenant_id)
+    def get_run(
+        self,
+        run_id: str,
+        tenant_id: str | None = None,
+        *,
+        hydrate_blobs: bool = False,
+        blob_store: Any | None = None,
+    ) -> dict[str, Any] | None:
+        """Fetch a single run by run_id, optionally scoped by tenant_id and hydrating >64KB blobs."""
+        return self.db.get_run(
+            run_id,
+            tenant_id=tenant_id,
+            hydrate_blobs=hydrate_blobs,
+            blob_store=blob_store,
+        )
 
     def list_runs(
         self,

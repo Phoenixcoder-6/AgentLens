@@ -187,31 +187,31 @@ def get_storage_adapter(
         - `postgresql://...` or `postgres://...` -> PostgreSQLStorageAdapter
         - `sqlite:///...` or file path / `:memory:` -> SQLiteStorageAdapter
     """
-    target = url_or_path
+    target: str | os.PathLike[str] | None = url_or_path
 
-    if target is None:
-        target = os.getenv("AGENTLENS_DB_URL") or os.getenv("DATABASE_URL")
+    if not target:
+        target = os.getenv("AGENTLENS_DB_URL") or os.getenv("DATABASE_URL") or None
 
-    if target is None:
+    if not target:
         try:
             from config.config_loader import get
 
-            target = get("storage", "db_url")
+            target = get("storage", "db_url") or None
         except Exception:
             target = None
 
-    if target is None:
-        target = os.getenv("DB_PATH")
+    if not target:
+        target = os.getenv("DB_PATH") or None
 
-    if target is None:
+    if not target:
         try:
             from config.config_loader import get
 
-            target = get("storage", "db_path")
+            target = get("storage", "db_path") or None
         except Exception:
             target = None
 
-    if target is None:
+    if not target:
         from storage.db import DEFAULT_DB_PATH
 
         target = DEFAULT_DB_PATH

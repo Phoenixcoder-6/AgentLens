@@ -672,31 +672,51 @@ class PostgreSQLStorageAdapter(BaseStorageAdapter):
 
         self._live_conn.commit()
 
-    def get_run(self, run_id: str, tenant_id: str | None = None) -> dict[str, Any] | None:
-        """Fetch a single run by run_id, optionally scoped by tenant_id."""
+    def get_run(
+        self,
+        run_id: str,
+        tenant_id: str | None = None,
+        *,
+        hydrate_blobs: bool = False,
+        blob_store: Any | None = None,
+    ) -> dict[str, Any] | None:
+        """Fetch a single run by run_id, optionally scoped by tenant_id and hydrating >64KB blobs."""
+        result: dict[str, Any] | None = None
         if self.mock_mode:
             r = self._mock_store.runs.get(run_id)
             if r is not None and tenant_id is not None:
                 if r.get("tenant_id", "default") != tenant_id:
                     return None
-            return r
+            result = dict(r) if r is not None else None
+        else:
+            if self._live_conn is None:
+                self._live_conn = self._connect_with_retry()
 
-        if self._live_conn is None:
-            self._live_conn = self._connect_with_retry()
+            with self._live_conn.cursor() as cur:
+                if tenant_id is not None:
+                    cur.execute(
+                        "SELECT * FROM runs WHERE run_id = %s AND tenant_id = %s;",
+                        (run_id, tenant_id),
+                    )
+                else:
+                    cur.execute("SELECT * FROM runs WHERE run_id = %s;", (run_id,))
+                row = cur.fetchone()
+                if row is not None:
+                    colnames = [desc[0] for desc in cur.description]
+                    result = dict(zip(colnames, row, strict=False))
 
-        with self._live_conn.cursor() as cur:
-            if tenant_id is not None:
-                cur.execute(
-                    "SELECT * FROM runs WHERE run_id = %s AND tenant_id = %s;",
-                    (run_id, tenant_id),
+        if hydrate_blobs and result and result.get("trace_json"):
+            try:
+                from storage.blob_store import hydrate_trace_json
+
+                result["trace_json"] = hydrate_trace_json(
+                    str(result["trace_json"]), blob_store=blob_store
                 )
-            else:
-                cur.execute("SELECT * FROM runs WHERE run_id = %s;", (run_id,))
-            row = cur.fetchone()
-            if row is None:
-                return None
-            colnames = [desc[0] for desc in cur.description]
-            return dict(zip(colnames, row, strict=False))
+            except Exception as exc:
+                logger.warning(
+                    "[PostgreSQLStorageAdapter] Blob hydration failed for %s: %s", run_id, exc
+                )
+        return result
 
     def list_runs(
         self,

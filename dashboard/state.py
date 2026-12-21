@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from typing import Any
 
 from analyzers.arbiter import Arbiter, evidence_from_information_loss
 from analyzers.detection.information_loss import InformationLossResult, InformationLossRule
@@ -86,15 +87,72 @@ class DiffResult:
     missing_in_b_count: int = 0
 
 
-_db: DatabaseManager | None = None
+_db: Any = None
+_adapter: Any = None
 
 
-def get_db() -> DatabaseManager:
-    global _db
+def get_storage() -> Any:
+    """
+    Return the active polymorphic BaseStorageAdapter resolved via `get_storage_adapter()`.
+    Honors AGENTLENS_DB_URL / DATABASE_URL (PostgreSQL or SQLite), DB_PATH, and config.yaml.
+    """
+    global _adapter
+    if _adapter is None:
+        from storage.base_adapter import get_storage_adapter
+
+        _adapter = get_storage_adapter()
+        _adapter.initialize()
+    return _adapter
+
+
+def get_db() -> Any:
+    """
+    Return the active database manager or storage adapter.
+    - When AGENTLENS_DB_URL / DATABASE_URL points to PostgreSQL, returns the initialized
+      PostgreSQLStorageAdapter.
+    - For SQLite (default), resolves via SQLiteStorageAdapter and returns its underlying
+      DatabaseManager for full backward compatibility.
+    """
+    global _db, _adapter
     if _db is None:
-        _db = DatabaseManager()
-        _db.initialize()
+        import os
+
+        db_url = (os.getenv("AGENTLENS_DB_URL") or os.getenv("DATABASE_URL") or "").strip()
+        if not db_url:
+            try:
+                from config.config_loader import get as cfg_get
+
+                db_url = str(cfg_get("storage", "db_url", "") or "").strip()
+            except Exception:
+                db_url = ""
+
+        if db_url.startswith(("postgresql://", "postgres://")):
+            adapter = get_storage()
+            _db = adapter
+        else:
+            _db = DatabaseManager()
+            _db.initialize()
     return _db
+
+
+def reset_db() -> None:
+    """Reset cached database/adapter singletons (useful when switching backends or in tests)."""
+    global _db, _adapter
+    _db = None
+    _adapter = None
+
+
+def _get_run_hydrated(
+    db: Any,
+    run_id: str,
+    *,
+    tenant_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Fetch a run with transparent >64KB blob hydration when supported by the backend."""
+    try:
+        return db.get_run(run_id, tenant_id=tenant_id, hydrate_blobs=True)
+    except TypeError:
+        return db.get_run(run_id, tenant_id=tenant_id) if tenant_id else db.get_run(run_id)
 
 
 def _extract_topic(trace_json_str: str) -> str:
@@ -234,9 +292,9 @@ def get_steps(run_id: str, tenant_id: str | None = None) -> list[StepRow]:
 
 
 def get_trace_steps(run_id: str) -> list[dict]:
-    """Return full step dicts from trace_json (includes handoff/output state)."""
+    """Return full step dicts from hydrated trace_json (includes handoff/output state)."""
     db = get_db()
-    row = db.get_run(run_id)
+    row = _get_run_hydrated(db, run_id)
     if not row or not row.get("trace_json"):
         return []
     data = json.loads(row["trace_json"])
@@ -492,7 +550,7 @@ def run_full_analysis(run_id: str, db: DatabaseManager | None = None) -> Analysi
     state = AnalysisState()
     try:
         db = db or get_db()
-        row = db.get_run(run_id)
+        row = _get_run_hydrated(db, run_id)
         if not row or not row.get("trace_json"):
             state.error = "trace_json not found"
             state.done = True
@@ -508,7 +566,7 @@ def run_full_analysis(run_id: str, db: DatabaseManager | None = None) -> Analysi
 
         from config.topology import ROLE_GATHERER, ROLE_SYNTHESIZER, get_topology
 
-        topo = get_topology()
+        topo = get_topology(workflow=run.workflow, trace=run, infer_from_trace=True)
         gatherer_id = topo.primary_agent_for_role(ROLE_GATHERER) or "researcher"
         synth_id = topo.primary_agent_for_role(ROLE_SYNTHESIZER) or "writer"
         upstream_id = topo.upstream_agent_for(synth_id) or gatherer_id
@@ -755,9 +813,9 @@ def get_cause_breakdown() -> list[dict]:
 
 
 def _load_run_trace(run_id: str) -> RunTrace | None:
-    """Load a full RunTrace from DB trace_json."""
+    """Load a full RunTrace from hydrated DB trace_json."""
     db = get_db()
-    row = db.get_run(run_id)
+    row = _get_run_hydrated(db, run_id)
     if not row or not row.get("trace_json"):
         return None
     return RunTrace(**json.loads(row["trace_json"]))
