@@ -170,8 +170,9 @@ class WorkflowValidator(Analyzer):
         """
         Determine whether `topo` applies to `trace`.
         Always applies if caller explicitly injected a topology or if `trace.workflow == topo.name`.
-        For default config topology, skips applying a foreign linear chain to unrelated
-        self-describing cyclic or parallel workflows whose agents are outside `topo`.
+        When falling back to the default config topology for an unregistered workflow name,
+        only applies if every executed agent belongs to `topo` (avoids false positives on
+        external custom workflows that only partially overlap agent names).
         """
         if self._explicit_topology is not None:
             return True
@@ -181,9 +182,7 @@ class WorkflowValidator(Analyzer):
         topo_agents = set(topo.required_agent_order())
         executed_agents = {step.agent for step in trace.steps}
 
-        if not executed_agents.intersection(topo_agents):
-            return False
-        if (has_cycles or has_parallel_fork) and not executed_agents.issubset(topo_agents):
+        if not executed_agents or not executed_agents.issubset(topo_agents):
             return False
 
         return True
