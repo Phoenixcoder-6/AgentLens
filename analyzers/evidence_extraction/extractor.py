@@ -19,9 +19,30 @@ import sys
 import time
 from typing import Any
 
-from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_groq import ChatGroq
 from pydantic import BaseModel, Field
+
+try:
+    from langchain_core.messages import HumanMessage, SystemMessage
+except ImportError:  # pragma: no cover - optional when using zero-dep HTTP LLM providers
+
+    class _FallbackMessage:
+        def __init__(self, content: str, msg_type: str) -> None:
+            self.content = content
+            self.type = msg_type
+
+    class SystemMessage(_FallbackMessage):  # type: ignore[no-redef]
+        def __init__(self, content: str) -> None:
+            super().__init__(content, "system")
+
+    class HumanMessage(_FallbackMessage):  # type: ignore[no-redef]
+        def __init__(self, content: str) -> None:
+            super().__init__(content, "human")
+
+
+try:
+    from langchain_groq import ChatGroq
+except ImportError:  # pragma: no cover - optional when using OpenAI/Anthropic/Ollama/HTTP
+    ChatGroq = None  # type: ignore[assignment,misc]
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 from config.config_loader import get
@@ -294,7 +315,7 @@ class EvidenceExtractor:
 
         max_tokens = int(get("llm", "extraction_max_tokens", 1024))
         provider = resolve_llm_provider(model_name=model_name)
-        if provider == "groq":
+        if provider == "groq" and ChatGroq is not None:
             return ChatGroq(
                 model=model_name,
                 temperature=self._temperature,

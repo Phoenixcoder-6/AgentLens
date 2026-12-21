@@ -38,6 +38,10 @@ logger = logging.getLogger(__name__)
 # ── Secret Key Management ─────────────────────────────────────────────────────
 DEFAULT_DASHBOARD_SECRET = "agentlens-default-dashboard-secret-key-32-chars-ok"
 SESSION_COOKIE_NAME = "agentlens_session"
+OIDC_STATE_COOKIE_NAME = "agentlens_oidc_state"
+
+# RFC 8017 §9.2 ASN.1 DigestInfo prefix for SHA-256 (RSASSA-PKCS1-v1_5)
+_PKCS1_SHA256_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
 
 
 def _get_dashboard_secret() -> str:
@@ -872,11 +876,87 @@ def map_oidc_claims_to_user(claims: dict[str, Any], config: OIDCConfig) -> Dashb
     )
 
 
+def verify_rs256_signature(
+    signing_input: bytes,
+    signature: bytes,
+    n_b64: str,
+    e_b64: str,
+) -> bool:
+    """
+    Pure-Python RFC 8017 RSASSA-PKCS1-v1_5 SHA-256 (RS256) verification against JWK (n, e).
+    Zero external cryptography dependencies required.
+    """
+    try:
+        n_bytes = _b64decode_str(n_b64)
+        e_bytes = _b64decode_str(e_b64)
+        n = int.from_bytes(n_bytes, "big")
+        e = int.from_bytes(e_bytes, "big")
+        k = (n.bit_length() + 7) // 8
+        if len(signature) != k or k < 11 + len(_PKCS1_SHA256_PREFIX) + 32:
+            return False
+
+        sig_int = int.from_bytes(signature, "big")
+        if sig_int >= n:
+            return False
+
+        em = pow(sig_int, e, n).to_bytes(k, "big")
+        digest = hashlib.sha256(signing_input).digest()
+        t = _PKCS1_SHA256_PREFIX + digest
+        ps_len = k - len(t) - 3
+        if ps_len < 8:
+            return False
+        expected_em = b"\x00\x01" + (b"\xff" * ps_len) + b"\x00" + t
+        return hmac.compare_digest(em, expected_em)
+    except Exception:
+        return False
+
+
+def _sign_oidc_state_cookie(payload: dict[str, Any], secret_key: str | None = None) -> str:
+    """Sign an OIDC state + PKCE verifier payload into a stateless multi-pod cookie token."""
+    secret = secret_key or _get_dashboard_secret()
+    pld_b64 = _b64encode_str(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    sig = hmac.new(secret.encode("utf-8"), pld_b64.encode("ascii"), hashlib.sha256).digest()
+    return f"{pld_b64}.{_b64encode_str(sig)}"
+
+
+def _verify_oidc_state_cookie(
+    cookie_value: str | None,
+    expected_state: str,
+    secret_key: str | None = None,
+) -> dict[str, Any] | None:
+    """Verify HMAC signature, expiry, and state equality on a stateless OIDC state cookie."""
+    if not cookie_value or "." not in cookie_value:
+        return None
+    parts = cookie_value.strip().split(".", 1)
+    if len(parts) != 2:
+        return None
+    pld_b64, sig_b64 = parts
+    secret = secret_key or _get_dashboard_secret()
+    expected_sig = hmac.new(
+        secret.encode("utf-8"), pld_b64.encode("ascii"), hashlib.sha256
+    ).digest()
+    try:
+        actual_sig = _b64decode_str(sig_b64)
+        if not hmac.compare_digest(actual_sig, expected_sig):
+            return None
+        record = json.loads(_b64decode_str(pld_b64).decode("utf-8"))
+    except Exception:
+        return None
+
+    if not isinstance(record, dict):
+        return None
+    if str(record.get("state") or "") != expected_state:
+        return None
+    if float(record.get("expires_at", 0.0)) <= time.time():
+        return None
+    return record
+
+
 class OIDCProvider:
     """
     Production OAuth2 / OIDC Authorization Code + PKCE (S256) client.
-    Supports OIDC Discovery, CSRF state protection, ID-token claim validation,
-    and userinfo enrichment.
+    Supports OIDC Discovery, stateless multi-pod signed CSRF state cookies,
+    HS256 & RS256 JWKS cryptographic ID-token verification, and userinfo enrichment.
     """
 
     def __init__(self, config: OIDCConfig | None = None, state_ttl_seconds: float = 600.0) -> None:
@@ -884,6 +964,7 @@ class OIDCProvider:
         self.state_ttl_seconds = max(60.0, state_ttl_seconds)
         self._lock = threading.Lock()
         self._discovery_doc: dict[str, Any] | None = None
+        self._jwks_keys: list[dict[str, Any]] | None = None
         self._pending_states: dict[str, dict[str, Any]] = {}
 
     @staticmethod
@@ -979,19 +1060,67 @@ class OIDCProvider:
         sep = "&" if "?" in auth_endpoint else "?"
         return f"{auth_endpoint}{sep}{urlencode(params)}", state
 
-    def _consume_state(self, state: str) -> dict[str, Any]:
-        """Single-use state consumption preventing CSRF and replay attacks."""
+    def get_state_cookie_value(self, state: str) -> str | None:
+        """Return a signed stateless cookie representing `state` for multi-pod K8s callbacks."""
+        with self._lock:
+            rec = self._pending_states.get(state)
+            if not rec:
+                return None
+            payload = {"state": state, **rec}
+        return _sign_oidc_state_cookie(payload)
+
+    def _consume_state(
+        self,
+        state: str,
+        *,
+        state_cookie: str | None = None,
+    ) -> dict[str, Any]:
+        """Single-use state consumption supporting both in-memory and stateless multi-pod cookies."""
         now = time.time()
         with self._lock:
             record = self._pending_states.pop(state, None)
+        if not record and state_cookie:
+            record = _verify_oidc_state_cookie(state_cookie, expected_state=state)
         if not record:
             raise OIDCAuthError("Invalid or already-used OIDC state parameter")
         if float(record["expires_at"]) <= now:
             raise OIDCAuthError("OIDC login state has expired; please sign in again")
         return record
 
-    def _validate_id_token(self, id_token: str, expected_nonce: str) -> dict[str, Any]:
-        """Decode and validate standard OIDC ID-token claims (and HS256 signature if applicable)."""
+    def _fetch_jwks(
+        self,
+        jwks_uri: str,
+        *,
+        http_client: Any | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch and cache public signing keys from the OIDC provider's JWKS URI."""
+        with self._lock:
+            if self._jwks_keys is not None:
+                return list(self._jwks_keys)
+        try:
+            if http_client is not None:
+                resp = http_client.get(jwks_uri, timeout=5.0)
+            else:
+                import httpx
+
+                resp = httpx.get(jwks_uri, timeout=5.0)
+            resp.raise_for_status()
+            keys = list(resp.json().get("keys") or [])
+        except Exception as exc:
+            raise OIDCAuthError(f"Failed to fetch OIDC JWKS from {jwks_uri}: {exc}") from exc
+        with self._lock:
+            self._jwks_keys = keys
+        return list(keys)
+
+    def _validate_id_token(
+        self,
+        id_token: str,
+        expected_nonce: str,
+        *,
+        jwks_uri: str = "",
+        http_client: Any | None = None,
+    ) -> dict[str, Any]:
+        """Decode and cryptographically validate OIDC ID-token (rejects alg=none, verifies HS256 & RS256 JWKS)."""
         parts = id_token.split(".")
         if len(parts) != 3:
             raise OIDCAuthError("Malformed OIDC id_token (expected 3 JWT segments)")
@@ -1002,20 +1131,39 @@ class OIDCProvider:
         except Exception as exc:
             raise OIDCAuthError(f"Unable to decode OIDC id_token: {exc}") from exc
 
-        alg = str(header.get("alg") or "")
+        alg = str(header.get("alg") or "").strip()
+        if not alg or alg.lower() == "none":
+            raise OIDCAuthError("Unsigned OIDC id_token ('alg: none') is rejected")
+
+        signing_input = f"{hdr_b64}.{pld_b64}".encode()
+        try:
+            actual_sig = _b64decode_str(sig_b64)
+        except Exception as exc:
+            raise OIDCAuthError("Malformed id_token signature") from exc
+
         if alg == "HS256" and self.config.client_secret:
-            signing_input = f"{hdr_b64}.{pld_b64}".encode()
             expected_sig = hmac.new(
                 self.config.client_secret.encode("utf-8"),
                 signing_input,
                 hashlib.sha256,
             ).digest()
-            try:
-                actual_sig = _b64decode_str(sig_b64)
-            except Exception as exc:
-                raise OIDCAuthError("Malformed id_token signature") from exc
             if not hmac.compare_digest(expected_sig, actual_sig):
                 raise OIDCAuthError("OIDC id_token HS256 signature mismatch")
+        elif alg == "RS256" and jwks_uri:
+            keys = self._fetch_jwks(jwks_uri, http_client=http_client)
+            kid = header.get("kid")
+            candidates = [
+                k
+                for k in keys
+                if k.get("kty") == "RSA" and (not kid or not k.get("kid") or k.get("kid") == kid)
+            ]
+            if not candidates or not any(
+                verify_rs256_signature(
+                    signing_input, actual_sig, str(k.get("n") or ""), str(k.get("e") or "")
+                )
+                for k in candidates
+            ):
+                raise OIDCAuthError("OIDC id_token RS256 JWKS signature verification failed")
 
         # Validate expiry
         exp = claims.get("exp")
@@ -1046,15 +1194,16 @@ class OIDCProvider:
         state: str,
         *,
         http_client: Any | None = None,
+        state_cookie: str | None = None,
     ) -> tuple[DashboardUser, str]:
         """
-        Validate state, exchange authorization code + PKCE verifier for tokens,
-        verify claims, and return (DashboardUser, next_path).
+        Validate state (memory or stateless multi-pod cookie), exchange authorization code +
+        PKCE verifier for tokens, verify claims/signatures, and return (DashboardUser, next_path).
         """
         if not self.config.enabled:
             raise OIDCAuthError("OIDC SSO is not configured/enabled")
 
-        state_record = self._consume_state(state)
+        state_record = self._consume_state(state, state_cookie=state_cookie)
         doc = self.discover(http_client=http_client)
         token_endpoint = str(doc.get("token_endpoint") or "")
         if not token_endpoint:
@@ -1095,7 +1244,14 @@ class OIDCProvider:
         claims: dict[str, Any] = {}
         id_token = token_data.get("id_token")
         if id_token:
-            claims.update(self._validate_id_token(str(id_token), str(state_record["nonce"])))
+            claims.update(
+                self._validate_id_token(
+                    str(id_token),
+                    str(state_record["nonce"]),
+                    jwks_uri=str(doc.get("jwks_uri") or ""),
+                    http_client=http_client,
+                )
+            )
 
         access_token = token_data.get("access_token")
         userinfo_endpoint = str(doc.get("userinfo_endpoint") or "")
@@ -1262,10 +1418,11 @@ def api_oidc_config() -> dict[str, Any]:
 
 @auth_router.get("/oidc/login")
 def api_oidc_login(
+    response: Response,
     next: str = "/",
     mode: str = "redirect",
 ) -> Any:
-    """Initiate OAuth2 / OIDC Authorization Code + PKCE login flow."""
+    """Initiate OAuth2 / OIDC Authorization Code + PKCE login flow (sets stateless multi-pod state cookie)."""
     provider = get_oidc_provider()
     if not provider.config.enabled:
         raise HTTPException(
@@ -1277,9 +1434,30 @@ def api_oidc_login(
     except OIDCAuthError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
+    state_cookie_val = provider.get_state_cookie_value(state)
     if mode == "json":
+        if state_cookie_val:
+            response.set_cookie(
+                key=OIDC_STATE_COOKIE_NAME,
+                value=state_cookie_val,
+                httponly=True,
+                samesite="lax",
+                secure=is_cookie_secure(),
+                max_age=int(provider.state_ttl_seconds),
+            )
         return {"authorization_url": auth_url, "state": state}
-    return RedirectResponse(url=auth_url, status_code=status.HTTP_302_FOUND)
+
+    redirect = RedirectResponse(url=auth_url, status_code=status.HTTP_302_FOUND)
+    if state_cookie_val:
+        redirect.set_cookie(
+            key=OIDC_STATE_COOKIE_NAME,
+            value=state_cookie_val,
+            httponly=True,
+            samesite="lax",
+            secure=is_cookie_secure(),
+            max_age=int(provider.state_ttl_seconds),
+        )
+    return redirect
 
 
 @auth_router.get("/oidc/callback")
@@ -1290,6 +1468,7 @@ def api_oidc_callback(
     error: str | None = None,
     error_description: str | None = None,
     mode: str = "redirect",
+    agentlens_oidc_state: str | None = Cookie(default=None),
 ) -> Any:
     """Complete OAuth2 / OIDC login, exchange authorization code, and issue session cookie."""
     if error:
@@ -1305,7 +1484,11 @@ def api_oidc_callback(
 
     provider = get_oidc_provider()
     try:
-        user, next_path = provider.exchange_code_for_user(code=code, state=state)
+        user, next_path = provider.exchange_code_for_user(
+            code=code,
+            state=state,
+            state_cookie=agentlens_oidc_state,
+        )
     except OIDCAuthError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -1316,15 +1499,15 @@ def api_oidc_callback(
     set_current_user(user)
 
     if mode == "json":
-        if response is not None:
-            response.set_cookie(
-                key=SESSION_COOKIE_NAME,
-                value=token,
-                httponly=True,
-                samesite="lax",
-                secure=is_cookie_secure(),
-                max_age=86400,
-            )
+        response.delete_cookie(key=OIDC_STATE_COOKIE_NAME)
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            httponly=True,
+            samesite="lax",
+            secure=is_cookie_secure(),
+            max_age=86400,
+        )
         return LoginResponse(
             status="authenticated",
             token=token,
@@ -1335,6 +1518,7 @@ def api_oidc_callback(
         )
 
     redirect = RedirectResponse(url=next_path, status_code=status.HTTP_302_FOUND)
+    redirect.delete_cookie(key=OIDC_STATE_COOKIE_NAME)
     redirect.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,

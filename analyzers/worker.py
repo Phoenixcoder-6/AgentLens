@@ -8,11 +8,14 @@ and strict multi-tenant job scoping.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
+import socket
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from abc import ABC, abstractmethod
@@ -26,6 +29,86 @@ from pydantic import BaseModel
 import dashboard.state as _state
 
 logger = logging.getLogger(__name__)
+
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "169.254.169.254",
+        "fd00:ec2::254",
+    }
+)
+
+
+class WebhookSecurityError(ValueError):
+    """Raised when a webhook URL violates SSRF / scheme / IP security policies."""
+
+
+def _webhook_allow_private_default() -> bool:
+    """Allow loopback/private webhooks only outside production unless explicitly toggled."""
+    env_flag = os.getenv("AGENTLENS_WEBHOOK_ALLOW_PRIVATE")
+    if env_flag is not None:
+        return env_flag.strip().lower() in ("1", "true", "yes", "on")
+    env = (os.getenv("AGENTLENS_ENV") or "").strip().lower()
+    return env not in ("prod", "production")
+
+
+def validate_webhook_url(url: str, *, allow_private: bool | None = None) -> str:
+    """
+    Validate a webhook callback URL against SSRF attacks (Tier 4):
+      - Strictly requires `http` or `https` scheme with a non-empty hostname.
+      - Always blocks cloud metadata endpoints (`169.254.0.0/16`, `metadata.google.internal`, etc.).
+      - Blocks loopback, RFC-1918 private, link-local, multicast, and reserved IPs when
+        `allow_private` is False (default in `AGENTLENS_ENV=production`).
+    """
+    if not url or not isinstance(url, str):
+        raise WebhookSecurityError("Webhook URL must be a non-empty string")
+
+    parsed = urllib.parse.urlparse(url.strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise WebhookSecurityError(
+            f"Unsupported webhook URL scheme '{scheme}'; only http and https are allowed"
+        )
+
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise WebhookSecurityError("Webhook URL is missing a hostname")
+
+    if host in _BLOCKED_METADATA_HOSTS:
+        raise WebhookSecurityError(f"Webhook target '{host}' is blocked (cloud metadata endpoint)")
+
+    permit_private = (
+        _webhook_allow_private_default() if allow_private is None else bool(allow_private)
+    )
+
+    # Check literal IP first, then DNS resolution
+    candidate_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    try:
+        candidate_ips.append(ipaddress.ip_address(host))
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or (443 if scheme == "https" else 80))
+            for info in infos:
+                sockaddr = info[4]
+                if sockaddr:
+                    candidate_ips.append(ipaddress.ip_address(sockaddr[0]))
+        except OSError:
+            # Unresolvable external hostnames will fail at connect time unless private-only check
+            candidate_ips = []
+
+    for ip in candidate_ips:
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            raise WebhookSecurityError(
+                f"Webhook target resolves to blocked link-local/reserved address ({ip})"
+            )
+        if not permit_private and (ip.is_private or ip.is_loopback or ip.is_reserved):
+            raise WebhookSecurityError(
+                f"Webhook target resolves to private/loopback address ({ip}), blocked in production"
+            )
+
+    return url.strip()
 
 
 class JobStatus(StrEnum):
@@ -507,13 +590,24 @@ class AnalysisJobManager:
             self._dispatch_webhook(job)
 
     def _dispatch_webhook(self, job: AnalysisJob) -> None:
-        """Send HTTP POST callback with job result payload."""
+        """Send HTTP POST callback with job result payload (SSRF-validated)."""
         if not job.webhook_url:
             return
         try:
+            safe_url = validate_webhook_url(job.webhook_url)
+        except WebhookSecurityError as exc:
+            logger.warning(
+                "[AnalysisJobManager] Blocked unsafe webhook URL %s: %s", job.webhook_url, exc
+            )
+            with self._lock:
+                job.webhook_status = "blocked"
+                self._store.save(job)
+            return
+
+        try:
             payload = json.dumps(job.model_dump()).encode("utf-8")
             req = urllib.request.Request(
-                job.webhook_url,
+                safe_url,
                 data=payload,
                 headers={
                     "Content-Type": "application/json",
@@ -521,7 +615,7 @@ class AnalysisJobManager:
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=self.webhook_timeout_sec) as resp:
+            with urllib.request.urlopen(req, timeout=self.webhook_timeout_sec) as resp:  # noqa: S310
                 code = getattr(resp, "status", getattr(resp, "code", 200))
                 with self._lock:
                     job.webhook_status = "delivered" if 200 <= code < 300 else "failed"

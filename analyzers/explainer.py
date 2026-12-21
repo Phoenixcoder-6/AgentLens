@@ -45,9 +45,30 @@ import time
 from typing import Any, cast
 
 from dotenv import load_dotenv
-from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_groq import ChatGroq
 from pydantic import BaseModel, Field, SecretStr
+
+try:
+    from langchain_core.messages import HumanMessage, SystemMessage
+except ImportError:  # pragma: no cover - optional when using zero-dep HTTP LLM providers
+
+    class _FallbackMessage:
+        def __init__(self, content: str, msg_type: str) -> None:
+            self.content = content
+            self.type = msg_type
+
+    class SystemMessage(_FallbackMessage):  # type: ignore[no-redef]
+        def __init__(self, content: str) -> None:
+            super().__init__(content, "system")
+
+    class HumanMessage(_FallbackMessage):  # type: ignore[no-redef]
+        def __init__(self, content: str) -> None:
+            super().__init__(content, "human")
+
+
+try:
+    from langchain_groq import ChatGroq
+except ImportError:  # pragma: no cover - optional when using OpenAI/Anthropic/Ollama/HTTP
+    ChatGroq = None  # type: ignore[assignment,misc]
 
 from config.config_loader import get
 from config.logging_config import get_logger
@@ -155,7 +176,7 @@ class LLMExplainer:
 
         max_tokens = int(get("llm", "explanation_max_tokens", 1024))
         provider = resolve_llm_provider(model_name=model_name)
-        if provider == "groq":
+        if provider == "groq" and ChatGroq is not None:
             api_key = os.getenv("GROQ_API_KEY")
             if not api_key:
                 raise OSError("GROQ_API_KEY not found. Copy .env.example to .env and set your key.")

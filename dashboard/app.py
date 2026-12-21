@@ -2160,7 +2160,7 @@ def mount_routes() -> None:
     try:
         from fastapi import FastAPI as _FastAPI
 
-        from api.router import health_router
+        from api.router import health_router, otlp_router
         from api.router import router as api_router
         from dashboard.auth import auth_router
 
@@ -2173,8 +2173,9 @@ def mount_routes() -> None:
         _api_app.include_router(api_router)
         app.mount("/api", _api_app)
 
-        # Include health_router and auth_router directly on NiceGUI's FastAPI app
+        # Include health_router, otlp_router (/v1/traces), and auth_router on NiceGUI's FastAPI app
         app.include_router(health_router)
+        app.include_router(otlp_router)
         app.include_router(auth_router)
         _ROUTES_MOUNTED = True
     except Exception as _mount_err:
@@ -2240,12 +2241,15 @@ def main() -> None:
     host = os.getenv("AGENTLENS_HOST", "0.0.0.0")
     port = int(os.getenv("AGENTLENS_PORT", os.getenv("PORT", "8080")))
 
+    from dashboard.auth import _get_dashboard_secret
+
     ui.run(
         title="AgentLens",
         host=host,
         port=port,
         reload=False,
         dark=True,
+        storage_secret=_get_dashboard_secret(),
         favicon=os.path.join(assets_dir, "logo.png")
         if os.path.exists(os.path.join(assets_dir, "logo.png"))
         else "🔬",

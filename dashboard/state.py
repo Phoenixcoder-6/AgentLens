@@ -6,6 +6,8 @@ All DB access, pipeline execution, and caching.
 from __future__ import annotations
 
 import json
+import os
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -17,8 +19,49 @@ from normalizer.normalizer import Normalizer
 from schema.models import AnalysisBundle, EvidenceRecord, RunTrace
 from storage.db import DatabaseManager
 
-# ── Module-level analysis cache (process lifetime) ────────────────────────────
-_analysis_cache: dict[str, AnalysisState] = {}
+
+class _BoundedLRUDict(OrderedDict[str, "AnalysisState"]):
+    """Bounded LRU dict capping in-memory analysis cache size to prevent OOM on long-lived servers."""
+
+    def __init__(self, max_size: int = 500) -> None:
+        super().__init__()
+        self.max_size = max(1, max_size)
+
+    def __setitem__(self, key: str, value: AnalysisState) -> None:
+        if key in self:
+            self.move_to_end(key)
+        super().__setitem__(key, value)
+        while len(self) > self.max_size:
+            self.popitem(last=False)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key in self:
+            self.move_to_end(key)
+            return self[key]
+        return default
+
+
+# ── Module-level bounded LRU analysis cache (Tier 4) ──────────────────────────
+_analysis_cache: dict[str, AnalysisState] = _BoundedLRUDict(
+    max_size=int(os.getenv("AGENTLENS_ANALYSIS_CACHE_MAX_SIZE", "500") or "500")
+)
+
+
+def _resolve_dashboard_tenant(tenant_id: str | None = None) -> str | None:
+    """Resolve effective tenant scope for dashboard helpers when dashboard auth is active."""
+    if tenant_id is not None:
+        return tenant_id
+    try:
+        from dashboard.auth import get_current_user, is_dashboard_auth_enabled
+
+        if is_dashboard_auth_enabled():
+            user = get_current_user()
+            if user is not None and not user.can_view_all_tenants:
+                return user.tenant_id
+    except Exception:
+        pass
+    return None
+
 
 # Estimated cost per token (GPT-4o proxy for display)
 COST_PER_TOKEN = 0.000005  # $0.005 per 1K tokens
@@ -757,15 +800,20 @@ def get_metrics_data(tenant_id: str | None = None) -> dict:
     return result
 
 
-def get_failure_timeline(days: int = 14) -> list[dict]:
+def get_failure_timeline(days: int = 14, tenant_id: str | None = None) -> list[dict]:
     """
-    Return daily P1/P2 failure counts for the last ``days`` days.
+    Return daily P1/P2 failure counts for the last ``days`` days (tenant-scoped when auth active).
 
     Each element: {"date": "YYYY-MM-DD", "p1": int, "p2": int, "total": int}
     Sorted ascending by date.
     """
     db = get_db()
-    runs = db.list_runs(limit=500)
+    eff_tenant = _resolve_dashboard_tenant(tenant_id)
+    runs = (
+        db.list_runs(limit=500, tenant_id=eff_tenant)
+        if eff_tenant is not None
+        else db.list_runs(limit=500)
+    )
 
     # Group by date
     from collections import defaultdict
@@ -803,16 +851,24 @@ def get_failure_timeline(days: int = 14) -> list[dict]:
     return result[-days:]
 
 
-def get_cause_breakdown() -> list[dict]:
+def get_cause_breakdown(tenant_id: str | None = None) -> list[dict]:
     """
-    Return top failure causes across all cached analyses.
+    Return top failure causes across cached analyses (tenant-scoped when auth active).
 
     Each element: {"cause": str, "count": int}  sorted by count descending.
     """
     from collections import Counter
 
+    eff_tenant = _resolve_dashboard_tenant(tenant_id)
+    allowed_run_ids: set[str] | None = None
+    if eff_tenant is not None:
+        db = get_db()
+        allowed_run_ids = {r["run_id"] for r in db.list_runs(limit=1000, tenant_id=eff_tenant)}
+
     counts: Counter[str] = Counter()
-    for cached in _analysis_cache.values():
+    for run_id, cached in _analysis_cache.items():
+        if allowed_run_ids is not None and run_id not in allowed_run_ids:
+            continue
         if cached and cached.bundle and cached.bundle.primary_cause:
             cause = str(cached.bundle.primary_cause.value)
             counts[cause] += 1
@@ -820,16 +876,17 @@ def get_cause_breakdown() -> list[dict]:
     return [{"cause": c, "count": n} for c, n in counts.most_common()]
 
 
-def _load_run_trace(run_id: str) -> RunTrace | None:
-    """Load a full RunTrace from hydrated DB trace_json."""
+def _load_run_trace(run_id: str, tenant_id: str | None = None) -> RunTrace | None:
+    """Load a full RunTrace from hydrated DB trace_json, respecting active tenant scope."""
     db = get_db()
-    row = _get_run_hydrated(db, run_id)
+    eff_tenant = _resolve_dashboard_tenant(tenant_id)
+    row = _get_run_hydrated(db, run_id, tenant_id=eff_tenant)
     if not row or not row.get("trace_json"):
         return None
     return RunTrace(**json.loads(row["trace_json"]))
 
 
-def compute_diff(run_id_a: str, run_id_b: str) -> DiffResult:
+def compute_diff(run_id_a: str, run_id_b: str, tenant_id: str | None = None) -> DiffResult:
     """
     Day 26: Align two runs using GraphAligner (Day 24) and score semantic
     similarity using SemanticSimilarityEngine (Day 25).
@@ -838,8 +895,9 @@ def compute_diff(run_id_a: str, run_id_b: str) -> DiffResult:
     """
     from diff_engine import align_traces, score_similarity
 
-    trace_a = _load_run_trace(run_id_a)
-    trace_b = _load_run_trace(run_id_b)
+    eff_tenant = _resolve_dashboard_tenant(tenant_id)
+    trace_a = _load_run_trace(run_id_a, tenant_id=eff_tenant)
+    trace_b = _load_run_trace(run_id_b, tenant_id=eff_tenant)
 
     if trace_a is None or trace_b is None:
         return DiffResult(
@@ -968,13 +1026,18 @@ def get_budget_alert_usd() -> float:
         return 1.00
 
 
-def total_cost_estimate() -> float:
+def total_cost_estimate(tenant_id: str | None = None) -> float:
     """
-    Estimate total LLM cost across all runs (display in header).
+    Estimate total LLM cost across runs (tenant-scoped when dashboard auth is active).
     Logs a WARNING if total estimated cost exceeds llm.budget_alert_usd.
     """
     db = get_db()
-    runs = db.list_runs(limit=500)
+    eff_tenant = _resolve_dashboard_tenant(tenant_id)
+    runs = (
+        db.list_runs(limit=500, tenant_id=eff_tenant)
+        if eff_tenant is not None
+        else db.list_runs(limit=500)
+    )
     total = 0
     for r in runs:
         total += _total_tokens(r["run_id"])
@@ -1012,13 +1075,14 @@ def verdict_for_bundle(bundle: AnalysisBundle | None) -> str:
     return "WARNING"
 
 
-def get_causal_graph(run_id: str, db=None):
-    """Return the CausalGraph for a run_id, computing it from trace_json if available."""
+def get_causal_graph(run_id: str, db=None, tenant_id: str | None = None):
+    """Return the CausalGraph for a run_id, computing it from hydrated trace_json if available."""
     from analyzers.causal.fault_tree import CausalGraphEngine
     from schema.models import RunTrace
 
     db = db or get_db()
-    row = db.get_run(run_id)
+    eff_tenant = _resolve_dashboard_tenant(tenant_id)
+    row = _get_run_hydrated(db, run_id, tenant_id=eff_tenant)
     if not row or not row.get("trace_json"):
         return None
     try:

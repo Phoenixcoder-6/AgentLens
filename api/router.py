@@ -406,8 +406,19 @@ def trigger_analysis(
             error=None,
         )
 
-    # Asynchronous background job (Day 69 default, Tier 2 durable + tenant-scoped)
+    # Asynchronous background job (Day 69 default, Tier 2 durable + tenant-scoped, Tier 4 SSRF-checked)
     webhook_url = payload.webhook_url if payload else None
+    if webhook_url:
+        from analyzers.worker import WebhookSecurityError, validate_webhook_url
+
+        try:
+            webhook_url = validate_webhook_url(webhook_url)
+        except WebhookSecurityError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid webhook_url: {exc}",
+            ) from exc
+
     job = get_job_manager().submit_job(
         run_id=run_id,
         webhook_url=webhook_url,
