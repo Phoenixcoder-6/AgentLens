@@ -84,6 +84,14 @@ def print_results(state: dict, topic: str) -> None:
 
 
 def main() -> None:
+    # Delegate Tier 3 operational subcommands (evaluate, keys, doctor, db, server, version)
+    # to the unified enterprise CLI while keeping `--topic` reference pipeline backward-compatible.
+    from agentlens.cli import CLI_SUBCOMMANDS
+    from agentlens.cli import main as cli_main
+
+    if len(sys.argv) > 1 and sys.argv[1] in CLI_SUBCOMMANDS:
+        raise SystemExit(cli_main(sys.argv[1:]))
+
     parser = argparse.ArgumentParser(
         description="Run the AgentLens reference pipeline (Researcher -> Writer -> Verifier)"
     )

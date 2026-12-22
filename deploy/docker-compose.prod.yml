@@ -1,0 +1,85 @@
+# Production Multi-Container Stack for AgentLens Enterprise (Tier 3)
+# Usage: docker compose -f deploy/docker-compose.prod.yml up -d
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-agentlens}
+      POSTGRES_USER: ${POSTGRES_USER:-agentlens}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agentlens} -d ${POSTGRES_DB:-agentlens}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  agentlens:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.prod
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "${AGENTLENS_PORT:-8080}:8080"
+    environment:
+      AGENTLENS_ENV: production
+      AGENTLENS_DB_URL: postgresql://${POSTGRES_USER:-agentlens}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-agentlens}
+      AGENTLENS_REDIS_URL: redis://redis:6379/0
+      AGENTLENS_AUTH_ENABLED: "1"
+      AGENTLENS_DASHBOARD_AUTH_ENABLED: "1"
+      AGENTLENS_DISABLE_DEMO_USERS: "1"
+      AGENTLENS_COOKIE_SECURE: "${AGENTLENS_COOKIE_SECURE:-1}"
+      AGENTLENS_RATE_LIMIT_ENABLED: "1"
+      AGENTLENS_RATE_LIMIT_BACKEND: "redis"
+      AGENTLENS_JOB_STORE: "redis"
+      AGENTLENS_OTLP_BUFFER_BACKEND: "redis"
+      AGENTLENS_JWT_SECRET: ${AGENTLENS_JWT_SECRET:?Set AGENTLENS_JWT_SECRET}
+      AGENTLENS_DASHBOARD_SECRET: ${AGENTLENS_DASHBOARD_SECRET:?Set AGENTLENS_DASHBOARD_SECRET}
+      AGENTLENS_LLM_PROVIDER: ${AGENTLENS_LLM_PROVIDER:-auto}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      AGENTLENS_OIDC_ENABLED: ${AGENTLENS_OIDC_ENABLED:-0}
+      AGENTLENS_OIDC_ISSUER: ${AGENTLENS_OIDC_ISSUER:-}
+      AGENTLENS_OIDC_CLIENT_ID: ${AGENTLENS_OIDC_CLIENT_ID:-}
+      AGENTLENS_OIDC_CLIENT_SECRET: ${AGENTLENS_OIDC_CLIENT_SECRET:-}
+      AGENTLENS_OIDC_REDIRECT_URI: ${AGENTLENS_OIDC_REDIRECT_URI:-}
+      AGENTLENS_BLOB_BACKEND: ${AGENTLENS_BLOB_BACKEND:-local}
+      AGENTLENS_BLOB_BUCKET: ${AGENTLENS_BLOB_BUCKET:-}
+    volumes:
+      - agentlens_data:/app/data
+
+  prometheus:
+    image: prom/prometheus:v2.52.0
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./observability/prometheus_alerts.yml:/etc/prometheus/alerts.yml:ro
+    depends_on:
+      - agentlens
+
+volumes:
+  pg_data:
+  redis_data:
+  agentlens_data:

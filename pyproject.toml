@@ -97,6 +97,7 @@ server_extra = "server"
 
 [project.scripts]
 agentlens = "app.main:main"
+agentlens-cli = "agentlens.cli:main"
 agentlens-dashboard = "dashboard.app:main"
 agentlens-seed = "sample_data.generate_demo_traces:main"
 

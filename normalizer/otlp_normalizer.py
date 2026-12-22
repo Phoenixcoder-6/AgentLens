@@ -28,8 +28,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
+from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -613,12 +615,390 @@ class _BufferedTrace:
     batch_count: int = 0
 
 
+class BaseOTLPBufferStore(ABC):
+    """Abstract backing store for in-flight OTLP span stitching across single or multi-pod servers."""
+
+    use_wall_clock: bool = False
+
+    @abstractmethod
+    def upsert(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str,
+        org_id: str,
+        spans: list[dict[str, Any]],
+        resource_attrs: dict[str, Any],
+        now_ts: float,
+        max_buffered_traces: int,
+    ) -> None:
+        """Append incoming spans for (tenant_id, trace_id)."""
+
+    @abstractmethod
+    def has_trace(self, tenant_id: str, trace_id: str) -> bool:
+        """Return True if (tenant_id, trace_id) has buffered spans."""
+
+    @abstractmethod
+    def pop_trace(self, tenant_id: str, trace_id: str) -> _BufferedTrace | None:
+        """Atomically pop and return the buffered trace."""
+
+    @abstractmethod
+    def pop_expired(self, cutoff_ts: float) -> list[_BufferedTrace]:
+        """Pop all buffered traces whose last_updated <= cutoff_ts."""
+
+    @abstractmethod
+    def pop_all(self, tenant_id: str | None = None) -> list[_BufferedTrace]:
+        """Pop all buffered traces, optionally filtered by tenant_id."""
+
+    @abstractmethod
+    def counts(
+        self,
+        tenant_id: str | None = None,
+        trace_id: str | None = None,
+    ) -> tuple[int, int]:
+        """Return (pending_traces, pending_spans)."""
+
+    @abstractmethod
+    def clear(self) -> None:
+        """Clear all buffered traces."""
+
+
+class InMemoryOTLPBufferStore(BaseOTLPBufferStore):
+    """Process-local thread-safe OTLP span buffer store (default for single-node & tests)."""
+
+    use_wall_clock: bool = False
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._buffers: dict[tuple[str, str], _BufferedTrace] = {}
+
+    def upsert(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str,
+        org_id: str,
+        spans: list[dict[str, Any]],
+        resource_attrs: dict[str, Any],
+        now_ts: float,
+        max_buffered_traces: int,
+    ) -> None:
+        with self._lock:
+            key = (tenant_id, trace_id)
+            if key not in self._buffers:
+                if len(self._buffers) >= max_buffered_traces:
+                    oldest_key = min(
+                        self._buffers,
+                        key=lambda k: self._buffers[k].last_updated_monotonic,
+                    )
+                    self._buffers.pop(oldest_key, None)
+                self._buffers[key] = _BufferedTrace(
+                    trace_id=trace_id,
+                    tenant_id=tenant_id,
+                    org_id=org_id,
+                    first_seen_monotonic=now_ts,
+                    last_updated_monotonic=now_ts,
+                )
+            buf = self._buffers[key]
+            buf.raw_spans.extend(spans)
+            for k, v in resource_attrs.items():
+                if k not in buf.resource_attrs or not buf.resource_attrs[k]:
+                    buf.resource_attrs[k] = v
+            buf.last_updated_monotonic = now_ts
+            buf.batch_count += 1
+
+    def has_trace(self, tenant_id: str, trace_id: str) -> bool:
+        with self._lock:
+            return (tenant_id, trace_id) in self._buffers
+
+    def pop_trace(self, tenant_id: str, trace_id: str) -> _BufferedTrace | None:
+        with self._lock:
+            return self._buffers.pop((tenant_id, trace_id), None)
+
+    def pop_expired(self, cutoff_ts: float) -> list[_BufferedTrace]:
+        with self._lock:
+            expired_keys = [
+                k for k, buf in self._buffers.items() if buf.last_updated_monotonic <= cutoff_ts
+            ]
+            return [self._buffers.pop(k) for k in expired_keys]
+
+    def pop_all(self, tenant_id: str | None = None) -> list[_BufferedTrace]:
+        with self._lock:
+            target_keys = [k for k in self._buffers if tenant_id is None or k[0] == tenant_id]
+            return [self._buffers.pop(k) for k in target_keys]
+
+    def counts(
+        self,
+        tenant_id: str | None = None,
+        trace_id: str | None = None,
+    ) -> tuple[int, int]:
+        with self._lock:
+            if trace_id is not None:
+                buf = self._buffers.get((tenant_id or "default", trace_id))
+                return (1, len(buf.raw_spans)) if buf else (0, 0)
+            if tenant_id is not None:
+                matched = [b for (t, _), b in self._buffers.items() if t == tenant_id]
+                return len(matched), sum(len(b.raw_spans) for b in matched)
+            return len(self._buffers), sum(len(b.raw_spans) for b in self._buffers.values())
+
+    def clear(self) -> None:
+        with self._lock:
+            self._buffers.clear()
+
+
+class SQLOTLPBufferStore(BaseOTLPBufferStore):
+    """
+    Shared SQL-backed OTLP span buffer (SQLite WAL or PostgreSQL).
+    Enables multi-worker / multi-pod out-of-order span stitching without requiring Redis.
+    """
+
+    use_wall_clock: bool = True
+
+    def __init__(self, db: Any | None = None) -> None:
+        self._db = db
+
+    def _resolve_db(self) -> Any:
+        if self._db is not None:
+            return self._db
+        import dashboard.state as _state
+
+        return _state.get_db()
+
+    @staticmethod
+    def _to_buffered(d: dict[str, Any]) -> _BufferedTrace:
+        return _BufferedTrace(
+            trace_id=str(d["trace_id"]),
+            tenant_id=str(d.get("tenant_id") or "default"),
+            org_id=str(d.get("org_id") or "default"),
+            raw_spans=list(d.get("raw_spans") or []),
+            resource_attrs=dict(d.get("resource_attrs") or {}),
+            first_seen_monotonic=float(d.get("first_seen_ts", 0.0)),
+            last_updated_monotonic=float(d.get("last_updated_ts", 0.0)),
+            batch_count=int(d.get("batch_count", 1)),
+        )
+
+    def upsert(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str,
+        org_id: str,
+        spans: list[dict[str, Any]],
+        resource_attrs: dict[str, Any],
+        now_ts: float,
+        max_buffered_traces: int,
+    ) -> None:
+        self._resolve_db().upsert_otlp_buffer(
+            tenant_id=tenant_id,
+            trace_id=trace_id,
+            org_id=org_id,
+            spans=spans,
+            resource_attrs=resource_attrs,
+            now_ts=now_ts,
+        )
+
+    def has_trace(self, tenant_id: str, trace_id: str) -> bool:
+        return bool(self._resolve_db().has_otlp_buffer(tenant_id, trace_id))
+
+    def pop_trace(self, tenant_id: str, trace_id: str) -> _BufferedTrace | None:
+        raw = self._resolve_db().pop_otlp_buffer(tenant_id, trace_id)
+        return self._to_buffered(raw) if raw else None
+
+    def pop_expired(self, cutoff_ts: float) -> list[_BufferedTrace]:
+        return [
+            self._to_buffered(r) for r in self._resolve_db().pop_expired_otlp_buffers(cutoff_ts)
+        ]
+
+    def pop_all(self, tenant_id: str | None = None) -> list[_BufferedTrace]:
+        return [
+            self._to_buffered(r)
+            for r in self._resolve_db().pop_all_otlp_buffers(tenant_id=tenant_id)
+        ]
+
+    def counts(
+        self,
+        tenant_id: str | None = None,
+        trace_id: str | None = None,
+    ) -> tuple[int, int]:
+        return self._resolve_db().count_otlp_buffers(tenant_id=tenant_id, trace_id=trace_id)
+
+    def clear(self) -> None:
+        self._resolve_db().clear_otlp_buffers()
+
+
+class RedisOTLPBufferStore(BaseOTLPBufferStore):
+    """
+    Distributed Redis OTLP span buffer for Kubernetes multi-pod stitching.
+    Keys each in-flight trace at `{key_prefix}{tenant_id}::{trace_id}` with automatic TTL.
+    """
+
+    use_wall_clock: bool = True
+
+    def __init__(
+        self,
+        redis_url: str | None = None,
+        *,
+        client: Any | None = None,
+        ttl_seconds: int = 600,
+        key_prefix: str = "agentlens:otlp:",
+    ) -> None:
+        self.redis_url = redis_url or os.getenv("AGENTLENS_REDIS_URL") or "redis://localhost:6379/0"
+        self.ttl_seconds = max(30, ttl_seconds)
+        self.key_prefix = key_prefix
+        self._client = client
+
+    def _get_client(self) -> Any:
+        if self._client is not None:
+            return self._client
+        import redis  # type: ignore[import-untyped]
+
+        self._client = redis.from_url(self.redis_url, decode_responses=True)
+        return self._client
+
+    def _key(self, tenant_id: str, trace_id: str) -> str:
+        return f"{self.key_prefix}{tenant_id}::{trace_id}"
+
+    @staticmethod
+    def _to_buffered(d: dict[str, Any]) -> _BufferedTrace:
+        return _BufferedTrace(
+            trace_id=str(d["trace_id"]),
+            tenant_id=str(d.get("tenant_id") or "default"),
+            org_id=str(d.get("org_id") or "default"),
+            raw_spans=list(d.get("raw_spans") or []),
+            resource_attrs=dict(d.get("resource_attrs") or {}),
+            first_seen_monotonic=float(d.get("first_seen_ts", 0.0)),
+            last_updated_monotonic=float(d.get("last_updated_ts", 0.0)),
+            batch_count=int(d.get("batch_count", 1)),
+        )
+
+    def upsert(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str,
+        org_id: str,
+        spans: list[dict[str, Any]],
+        resource_attrs: dict[str, Any],
+        now_ts: float,
+        max_buffered_traces: int,
+    ) -> None:
+        client = self._get_client()
+        key = self._key(tenant_id, trace_id)
+        raw = client.get(key)
+        if raw:
+            rec = json.loads(raw)
+            rec["raw_spans"].extend(spans)
+            for k, v in resource_attrs.items():
+                if k not in rec["resource_attrs"] or not rec["resource_attrs"][k]:
+                    rec["resource_attrs"][k] = v
+            rec["last_updated_ts"] = now_ts
+            rec["batch_count"] = int(rec.get("batch_count", 1)) + 1
+        else:
+            rec = {
+                "trace_id": trace_id,
+                "tenant_id": tenant_id,
+                "org_id": org_id,
+                "raw_spans": list(spans),
+                "resource_attrs": dict(resource_attrs),
+                "first_seen_ts": now_ts,
+                "last_updated_ts": now_ts,
+                "batch_count": 1,
+            }
+        client.setex(key, self.ttl_seconds, json.dumps(rec))
+
+    def has_trace(self, tenant_id: str, trace_id: str) -> bool:
+        return self._get_client().get(self._key(tenant_id, trace_id)) is not None
+
+    def pop_trace(self, tenant_id: str, trace_id: str) -> _BufferedTrace | None:
+        client = self._get_client()
+        key = self._key(tenant_id, trace_id)
+        raw = client.get(key)
+        if not raw:
+            return None
+        client.delete(key)
+        return self._to_buffered(json.loads(raw))
+
+    def pop_expired(self, cutoff_ts: float) -> list[_BufferedTrace]:
+        client = self._get_client()
+        out: list[_BufferedTrace] = []
+        for key in list(client.keys(f"{self.key_prefix}*")):
+            raw = client.get(key)
+            if not raw:
+                continue
+            rec = json.loads(raw)
+            if float(rec.get("last_updated_ts", 0.0)) <= cutoff_ts:
+                client.delete(key)
+                out.append(self._to_buffered(rec))
+        return out
+
+    def pop_all(self, tenant_id: str | None = None) -> list[_BufferedTrace]:
+        client = self._get_client()
+        out: list[_BufferedTrace] = []
+        for key in list(client.keys(f"{self.key_prefix}*")):
+            raw = client.get(key)
+            if not raw:
+                continue
+            rec = json.loads(raw)
+            if tenant_id is None or rec.get("tenant_id") == tenant_id:
+                client.delete(key)
+                out.append(self._to_buffered(rec))
+        return out
+
+    def counts(
+        self,
+        tenant_id: str | None = None,
+        trace_id: str | None = None,
+    ) -> tuple[int, int]:
+        client = self._get_client()
+        if trace_id is not None:
+            raw = client.get(self._key(tenant_id or "default", trace_id))
+            if not raw:
+                return 0, 0
+            rec = json.loads(raw)
+            return 1, len(rec.get("raw_spans") or [])
+        traces = 0
+        spans = 0
+        for key in list(client.keys(f"{self.key_prefix}*")):
+            raw = client.get(key)
+            if not raw:
+                continue
+            rec = json.loads(raw)
+            if tenant_id is None or rec.get("tenant_id") == tenant_id:
+                traces += 1
+                spans += len(rec.get("raw_spans") or [])
+        return traces, spans
+
+    def clear(self) -> None:
+        client = self._get_client()
+        keys = list(client.keys(f"{self.key_prefix}*"))
+        if keys:
+            client.delete(*keys)
+
+
+def _resolve_default_otlp_store() -> BaseOTLPBufferStore:
+    """Resolve OTLP span buffer backend from env/config (`memory` default, `sql`, or `redis`)."""
+    backend = (os.getenv("AGENTLENS_OTLP_BUFFER_BACKEND") or "").strip().lower()
+    if not backend:
+        cfg_val = config_loader.get("otlp", "buffer_backend")
+        if cfg_val:
+            backend = str(cfg_val).strip().lower()
+    if not backend and os.getenv("AGENTLENS_REDIS_URL"):
+        backend = "redis"
+
+    if backend == "redis":
+        return RedisOTLPBufferStore()
+    if backend == "sql":
+        return SQLOTLPBufferStore()
+    return InMemoryOTLPBufferStore()
+
+
 class OTLPSpanAggregator:
     """
-    Thread-safe in-flight OTLP span aggregator buffer (Day 78).
+    Thread-safe in-flight OTLP span aggregator buffer (Day 78 & Tier 3 Distributed).
     Accumulates partitioned or out-of-order OTLP span batches keyed by `(tenant_id, trace_id)`,
     deduplicates spans by `spanId`, and stitches them into a single coherent DAG `RunTrace`
     upon explicit flush or inactivity timeout (`buffer_timeout_sec`).
+    Supports `memory`, `sql` (SQLite/PostgreSQL), and `redis` backends for multi-pod deployments.
     """
 
     def __init__(
@@ -626,6 +1006,7 @@ class OTLPSpanAggregator:
         buffer_timeout_sec: float | None = None,
         max_buffered_traces: int | None = None,
         normalizer: OTLPNormalizer | None = None,
+        store: BaseOTLPBufferStore | None = None,
     ) -> None:
         otlp_cfg = config_loader.get("otlp", None, {}) or {}
         if not isinstance(otlp_cfg, dict):
@@ -642,10 +1023,20 @@ class OTLPSpanAggregator:
             else int(otlp_cfg.get("max_buffered_traces", DEFAULT_OTLP_MAX_BUFFERED_TRACES))
         )
         self.normalizer: OTLPNormalizer = normalizer or OTLPNormalizer()
+        self._store: BaseOTLPBufferStore = (
+            store if store is not None else _resolve_default_otlp_store()
+        )
         self._lock = threading.RLock()
-        self._buffers: dict[tuple[str, str], _BufferedTrace] = {}
+        self._buffers: dict[tuple[str, str], _BufferedTrace] = (
+            self._store._buffers if isinstance(self._store, InMemoryOTLPBufferStore) else {}
+        )
         self._total_stitched_traces: int = 0
         self._total_buffered_batches: int = 0
+
+    def _now(self, explicit_now: float | None = None) -> float:
+        if explicit_now is not None:
+            return explicit_now
+        return time.time() if self._store.use_wall_clock else time.monotonic()
 
     def add_payload(
         self,
@@ -659,39 +1050,22 @@ class OTLPSpanAggregator:
         Ingest an OTLP JSON payload batch into the in-flight buffer without finalizing yet.
         Returns the list of `trace_id`s updated by this batch.
         """
-        ts_now = time.monotonic() if now is None else now
+        ts_now = self._now(now)
         traces_by_id, resource_attrs_by_trace = self.normalizer.extract_raw_spans_by_trace(payload)
         touched: list[str] = []
 
         with self._lock:
             self._total_buffered_batches += 1
             for trace_id, spans in traces_by_id.items():
-                key = (tenant_id, trace_id)
-                if key not in self._buffers:
-                    if len(self._buffers) >= self.max_buffered_traces:
-                        # Evict oldest stale entry to bound memory
-                        oldest_key = min(
-                            self._buffers,
-                            key=lambda k: self._buffers[k].last_updated_monotonic,
-                        )
-                        self._buffers.pop(oldest_key, None)
-
-                    self._buffers[key] = _BufferedTrace(
-                        trace_id=trace_id,
-                        tenant_id=tenant_id,
-                        org_id=org_id,
-                        first_seen_monotonic=ts_now,
-                        last_updated_monotonic=ts_now,
-                    )
-
-                buf = self._buffers[key]
-                buf.raw_spans.extend(spans)
-                r_attrs = resource_attrs_by_trace.get(trace_id, {})
-                for k, v in r_attrs.items():
-                    if k not in buf.resource_attrs or not buf.resource_attrs[k]:
-                        buf.resource_attrs[k] = v
-                buf.last_updated_monotonic = ts_now
-                buf.batch_count += 1
+                self._store.upsert(
+                    tenant_id=tenant_id,
+                    trace_id=trace_id,
+                    org_id=org_id,
+                    spans=spans,
+                    resource_attrs=resource_attrs_by_trace.get(trace_id, {}),
+                    now_ts=ts_now,
+                    max_buffered_traces=self.max_buffered_traces,
+                )
                 touched.append(trace_id)
 
         return touched
@@ -699,7 +1073,7 @@ class OTLPSpanAggregator:
     def has_trace(self, trace_id: str, tenant_id: str = "default") -> bool:
         """Return True if `trace_id` currently has buffered spans awaiting stitching."""
         with self._lock:
-            return (tenant_id, trace_id) in self._buffers
+            return self._store.has_trace(tenant_id, trace_id)
 
     def flush_trace(
         self,
@@ -709,7 +1083,7 @@ class OTLPSpanAggregator:
     ) -> RunTrace | None:
         """Remove a buffered trace and stitch all its accumulated spans into a RunTrace DAG."""
         with self._lock:
-            buf = self._buffers.pop((tenant_id, trace_id), None)
+            buf = self._store.pop_trace(tenant_id, trace_id)
             if buf is None:
                 return None
             self._total_stitched_traces += 1
@@ -724,17 +1098,11 @@ class OTLPSpanAggregator:
 
     def flush_expired(self, now: float | None = None) -> list[RunTrace]:
         """Flush and stitch all buffered traces whose inactivity exceeded `buffer_timeout_sec`."""
-        ts_now = time.monotonic() if now is None else now
-        expired_bufs: list[_BufferedTrace] = []
+        ts_now = self._now(now)
+        cutoff = ts_now - self.buffer_timeout_sec
 
         with self._lock:
-            expired_keys = [
-                k
-                for k, buf in self._buffers.items()
-                if (ts_now - buf.last_updated_monotonic) >= self.buffer_timeout_sec
-            ]
-            for k in expired_keys:
-                expired_bufs.append(self._buffers.pop(k))
+            expired_bufs = self._store.pop_expired(cutoff)
             self._total_stitched_traces += len(expired_bufs)
 
         return [
@@ -750,11 +1118,8 @@ class OTLPSpanAggregator:
 
     def flush_all(self, tenant_id: str | None = None) -> list[RunTrace]:
         """Flush and stitch all buffered traces (optionally filtered to a single tenant)."""
-        flushed_bufs: list[_BufferedTrace] = []
         with self._lock:
-            target_keys = [k for k in self._buffers if tenant_id is None or k[0] == tenant_id]
-            for k in target_keys:
-                flushed_bufs.append(self._buffers.pop(k))
+            flushed_bufs = self._store.pop_all(tenant_id=tenant_id)
             self._total_stitched_traces += len(flushed_bufs)
 
         return [
@@ -771,22 +1136,26 @@ class OTLPSpanAggregator:
     def pending_trace_count(self) -> int:
         """Number of in-flight traces currently buffered."""
         with self._lock:
-            return len(self._buffers)
+            trace_count, _ = self._store.counts()
+            return trace_count
 
     def pending_span_count(self, trace_id: str | None = None, tenant_id: str = "default") -> int:
         """Number of raw buffered spans (for a specific trace or total across all buffered traces)."""
         with self._lock:
             if trace_id is not None:
-                buf = self._buffers.get((tenant_id, trace_id))
-                return len(buf.raw_spans) if buf else 0
-            return sum(len(b.raw_spans) for b in self._buffers.values())
+                _, span_count = self._store.counts(tenant_id=tenant_id, trace_id=trace_id)
+                return span_count
+            _, span_count = self._store.counts()
+            return span_count
 
     def stats(self) -> dict[str, Any]:
         """Return diagnostic metrics for the OTLP span aggregator."""
         with self._lock:
+            pending_traces, pending_spans = self._store.counts()
             return {
-                "pending_traces": len(self._buffers),
-                "pending_spans": sum(len(b.raw_spans) for b in self._buffers.values()),
+                "backend": type(self._store).__name__,
+                "pending_traces": pending_traces,
+                "pending_spans": pending_spans,
                 "buffer_timeout_sec": self.buffer_timeout_sec,
                 "max_buffered_traces": self.max_buffered_traces,
                 "total_stitched_traces": self._total_stitched_traces,
@@ -796,7 +1165,7 @@ class OTLPSpanAggregator:
     def clear(self) -> None:
         """Clear all buffered in-flight traces (used for test isolation)."""
         with self._lock:
-            self._buffers.clear()
+            self._store.clear()
 
 
 _GLOBAL_AGGREGATOR: OTLPSpanAggregator | None = None

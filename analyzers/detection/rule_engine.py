@@ -127,7 +127,7 @@ class RuleEngine(Analyzer):
         # 2. Reasoning Rules (Day 40a: role-based topology resolution)
         from config.topology import ROLE_GATHERER, ROLE_SYNTHESIZER, get_topology
 
-        topo = get_topology()
+        topo = get_topology(workflow=trace.workflow, trace=trace, infer_from_trace=True)
         res_step = topo.find_step_for_role(trace.steps, ROLE_GATHERER)
         wr_step = topo.find_step_for_role(trace.steps, ROLE_SYNTHESIZER)
         upstream_step = topo.find_upstream_step(trace.steps, wr_step) or res_step

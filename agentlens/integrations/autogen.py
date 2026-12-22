@@ -24,7 +24,7 @@ from typing import Any
 from uuid import uuid4
 
 from capture.handoff import HandoffCapture
-from normalizer.normalizer import Normalizer
+from capture.session import CaptureSession
 from schema.models import (
     AgentStep,
     AnalysisBundle,
@@ -33,8 +33,6 @@ from schema.models import (
     TokenUsage,
 )
 from schema.span import SpanType, TraceSpan
-from storage.db import DatabaseManager
-from storage.writer import StorageWriter
 
 logger = logging.getLogger("agentlens.integrations.autogen")
 
@@ -173,14 +171,25 @@ class AgentLensAutoGenHook:
         if any(s.status in (StepStatus.ERROR, StepStatus.FAILURE) for s in self.trace.steps):
             self.trace.status = StepStatus.FAILURE
 
+        # Ship remotely if AGENTLENS_ENDPOINT is configured (thin-client mode)
+        CaptureSession._ship_trace_to_endpoint(self.trace)
+
         if self.save_to_db:
             try:
+                from normalizer.normalizer import Normalizer
+                from storage.db import DatabaseManager
+                from storage.writer import StorageWriter
+
                 db = DatabaseManager()
                 db.initialize()
                 normalized = Normalizer().normalize_run(self.trace)
                 StorageWriter(db).write_run(
                     normalized,
                     trace_json=self.trace.model_dump_json(indent=2),
+                )
+            except ImportError:
+                logger.debug(
+                    "Thin-client mode: local storage/normalizer unavailable; skipping DB write."
                 )
             except Exception as exc:
                 logger.warning("Failed to auto-save AutoGen trace to database: %s", exc)

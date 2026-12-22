@@ -6,8 +6,9 @@
 # LLM Provider
 # ─────────────────────────────────────────────
 llm:
-  provider: "groq"                          # groq | openai | local
-  model: "openai/gpt-oss-120b"              # Groq primary model ID
+  provider: "groq"                          # groq | openai | anthropic | ollama | auto
+  base_url: ""                              # Optional custom base URL (Azure/vLLM/OpenRouter/Ollama)
+  model: "openai/gpt-oss-120b"              # Primary model ID
   primary_model: "openai/gpt-oss-120b"      # Alias for primary model ID (Day 40)
   fallback_model: "openai/gpt-oss-20b"      # Groq fallback model ID if primary fails
   temperature: 0.0                          # Deterministic output for extraction
@@ -224,8 +225,39 @@ capture:
 analysis_worker:
   enabled: true                           # Enable background worker pool for analysis jobs
   max_workers: 4                          # Number of concurrent analysis threads
-  job_ttl_hours: 24                       # Job result retention in memory
+  job_ttl_hours: 24                       # Job result retention in hours
+  job_store: "sql"                        # "sql" | "redis" | "memory" (Tier 2 durable job store)
   webhook_timeout_sec: 5.0                # Webhook dispatch timeout in seconds
+
+# ─────────────────────────────────────────────
+# Enterprise API Auth & Rate Limiting (Tier 2)
+# ─────────────────────────────────────────────
+api:
+  auth_enabled: false                     # Set AGENTLENS_AUTH_ENABLED=1 in production
+  rate_limit:
+    enabled: false                        # Set AGENTLENS_RATE_LIMIT_ENABLED=1 in production
+    backend: "memory"                     # "memory" | "sql" | "redis"
+    requests_per_window: 120              # Max requests per tenant/principal per window
+    window_seconds: 60                    # Window duration in seconds
+
+# ─────────────────────────────────────────────
+# Enterprise Dashboard Auth & OIDC SSO (Tier 2)
+# ─────────────────────────────────────────────
+dashboard:
+  auth_enabled: false                     # Set AGENTLENS_DASHBOARD_AUTH_ENABLED=1 in production
+  disable_demo_users: false               # Set AGENTLENS_DISABLE_DEMO_USERS=1 in production
+  oidc:
+    enabled: false                        # Set AGENTLENS_OIDC_ENABLED=1 or configure issuer+client_id
+    provider_name: "SSO"                  # Display label on login button (e.g. Okta, Auth0, Google)
+    issuer: ""                            # e.g. https://accounts.google.com or https://your-org.okta.com
+    client_id: ""                         # OAuth2 / OIDC client ID
+    client_secret: ""                     # Prefer AGENTLENS_OIDC_CLIENT_SECRET env var
+    redirect_uri: "http://localhost:8080/auth/oidc/callback"
+    scopes: "openid email profile"
+    role_claim: "roles"
+    tenant_claim: "tenant_id"
+    default_role: "viewer"
+    default_tenant: "default"
 
 # ─────────────────────────────────────────────
 # Production SRE & Deployment Guards (Day 70)
@@ -241,8 +273,47 @@ deployment:
 # OTLP In-Flight Span Aggregator (Day 78)
 # ─────────────────────────────────────────────
 otlp:
+  buffer_backend: "memory"                 # "memory" | "sql" | "redis" (Tier 3 distributed stitching)
   buffer_timeout_sec: 2.0                  # Inactivity timeout before stitching buffered spans
   max_buffered_traces: 1000                # Max concurrent in-flight traces in aggregator buffer
+
+# ─────────────────────────────────────────────
+# Per-Workflow Pipeline Topologies (Multi-Flow Support)
+# Keyed by `trace.workflow`. Falls back to `pipeline:` above or
+# auto-inferred `@trace_agent(role=...)` span attributes.
+# ─────────────────────────────────────────────
+pipelines:
+  research_report_pipeline:
+    agents:
+      - id: "researcher"
+        role: "information_gatherer"
+      - id: "writer"
+        role: "synthesizer"
+        receives_from: "researcher"
+      - id: "verifier"
+        role: "quality_checker"
+        receives_from: "writer"
+  code_review_pipeline:
+    agents:
+      - id: "planner"
+        role: "information_gatherer"
+      - id: "coder"
+        role: "synthesizer"
+        receives_from: "planner"
+      - id: "reviewer"
+        role: "quality_checker"
+        receives_from: "coder"
+  support_triage_pipeline:
+    agents:
+      - id: "kb_retriever"
+        role: "information_gatherer"
+      - id: "responder"
+        role: "synthesizer"
+        receives_from: "kb_retriever"
+      - id: "qa_auditor"
+        role: "quality_checker"
+        receives_from: "responder"
+
 
 
 

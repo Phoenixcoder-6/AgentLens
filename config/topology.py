@@ -9,16 +9,72 @@ and `receives_from` handoff edges in `config/config.yaml` (`pipeline.agents`).
 
 from __future__ import annotations
 
+import re
 from collections import deque
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from config import config_loader
 from schema.models import AgentStep
 
+if TYPE_CHECKING:
+    from schema.models import RunTrace
+
 ROLE_GATHERER = "information_gatherer"
 ROLE_SYNTHESIZER = "synthesizer"
 ROLE_CHECKER = "quality_checker"
+
+# Synonyms mapped to canonical roles when inferring topology from @trace_agent(role=...)
+_ROLE_SYNONYMS: dict[str, str] = {
+    # Gatherer aliases
+    "information_gatherer": ROLE_GATHERER,
+    "gatherer": ROLE_GATHERER,
+    "researcher": ROLE_GATHERER,
+    "retriever": ROLE_GATHERER,
+    "fetcher": ROLE_GATHERER,
+    "collector": ROLE_GATHERER,
+    "search": ROLE_GATHERER,
+    "searcher": ROLE_GATHERER,
+    "rag": ROLE_GATHERER,
+    "rag_retriever": ROLE_GATHERER,
+    "loader": ROLE_GATHERER,
+    "extractor": ROLE_GATHERER,
+    # Synthesizer aliases
+    "synthesizer": ROLE_SYNTHESIZER,
+    "writer": ROLE_SYNTHESIZER,
+    "summarizer": ROLE_SYNTHESIZER,
+    "responder": ROLE_SYNTHESIZER,
+    "generator": ROLE_SYNTHESIZER,
+    "coder": ROLE_SYNTHESIZER,
+    "author": ROLE_SYNTHESIZER,
+    "drafter": ROLE_SYNTHESIZER,
+    "analyst": ROLE_SYNTHESIZER,
+    "reporter": ROLE_SYNTHESIZER,
+    "composer": ROLE_SYNTHESIZER,
+    "transformer": ROLE_SYNTHESIZER,
+    # Quality checker aliases
+    "quality_checker": ROLE_CHECKER,
+    "checker": ROLE_CHECKER,
+    "verifier": ROLE_CHECKER,
+    "reviewer": ROLE_CHECKER,
+    "auditor": ROLE_CHECKER,
+    "critic": ROLE_CHECKER,
+    "validator": ROLE_CHECKER,
+    "judge": ROLE_CHECKER,
+    "guardrail": ROLE_CHECKER,
+    "qa": ROLE_CHECKER,
+}
+
+_PROMPT_ROLE_RE = re.compile(r"\bRole:\s*([A-Za-z0-9_-]+)", re.IGNORECASE)
+
+
+def normalize_role_label(raw_role: str | None) -> str | None:
+    """Normalize a user-declared role label (e.g. 'retriever', 'coder', 'reviewer') to a canonical role."""
+    if not raw_role:
+        return None
+    cleaned = str(raw_role).strip().lower().replace(" ", "_").replace("-", "_")
+    return _ROLE_SYNONYMS.get(cleaned)
+
 
 DEFAULT_AGENTS: list[dict[str, str | None]] = [
     {"id": "researcher", "role": ROLE_GATHERER, "receives_from": None},
@@ -270,13 +326,143 @@ class PipelineTopology:
         """Return a valid Kahn topological ordering of all topology nodes."""
         return [nid for layer in self.topological_layers() for nid in layer]
 
+    @classmethod
+    def from_trace(cls, trace: RunTrace) -> PipelineTopology | None:
+        """
+        Auto-infer a PipelineTopology directly from a RunTrace's `@trace_agent(role=...)`
+        span attributes or prompt role tags (`Role: <role>`).
+
+        Returns None if the trace contains no explicit role annotations so callers can
+        safely fall back to configured defaults.
+        """
+        if not trace.steps:
+            return None
+
+        # Map agent name -> declared raw role from spans or step prompts
+        declared_roles: dict[str, str] = {}
+        for span in getattr(trace, "spans", None) or []:
+            attrs = getattr(span, "attributes", None) or {}
+            raw_role = attrs.get("role") or attrs.get("agent.role")
+            if raw_role and span.name:
+                norm = normalize_role_label(str(raw_role))
+                if norm:
+                    declared_roles[span.name] = norm
+
+        for step in trace.steps:
+            if step.agent in declared_roles:
+                continue
+            m = _PROMPT_ROLE_RE.search(step.prompt or "")
+            if m:
+                norm = normalize_role_label(m.group(1))
+                if norm:
+                    declared_roles[step.agent] = norm
+
+        if not declared_roles:
+            return None
+
+        # Build ordered agent specs and parent links from trace execution order
+        step_by_num: dict[str, str] = {str(s.step): s.agent for s in trace.steps}
+        seen_agents: list[str] = []
+        parents_by_agent: dict[str, list[str]] = {}
+        for idx, step in enumerate(trace.steps):
+            if step.agent not in seen_agents:
+                seen_agents.append(step.agent)
+            if step.agent not in parents_by_agent:
+                parents_by_agent[step.agent] = []
+            if step.parent_step:
+                for pref in str(step.parent_step).split(","):
+                    p_agent = step_by_num.get(pref.strip())
+                    if (
+                        p_agent
+                        and p_agent != step.agent
+                        and p_agent not in parents_by_agent[step.agent]
+                    ):
+                        parents_by_agent[step.agent].append(p_agent)
+            elif idx > 0:
+                prev_agent = trace.steps[idx - 1].agent
+                if prev_agent != step.agent and prev_agent not in parents_by_agent[step.agent]:
+                    parents_by_agent[step.agent].append(prev_agent)
+
+        agent_specs: list[dict[str, Any]] = []
+        for idx, aid in enumerate(seen_agents):
+            role = declared_roles.get(aid) or cls._infer_role(idx, len(seen_agents))
+            p_list = parents_by_agent.get(aid, [])
+            receives_from: str | list[str] | None
+            if len(p_list) > 1:
+                receives_from = p_list
+            elif len(p_list) == 1:
+                receives_from = p_list[0]
+            else:
+                receives_from = None
+            agent_specs.append({"id": aid, "role": role, "receives_from": receives_from})
+
+        return cls(agents=agent_specs, pipeline_name=trace.workflow)
+
+
+def _load_named_pipeline_agents(workflow: str) -> list[dict[str, Any]] | None:
+    """Look up a per-workflow agent list under `pipelines.<workflow>.agents` in config.yaml."""
+    if not workflow:
+        return None
+    try:
+        pipelines_cfg = config_loader.get("pipelines", None, {}) or {}
+        if isinstance(pipelines_cfg, dict):
+            wf_entry = pipelines_cfg.get(workflow)
+            if isinstance(wf_entry, dict):
+                wf_agents = wf_entry.get("agents")
+                if isinstance(wf_agents, list) and wf_agents:
+                    return wf_agents
+    except Exception:
+        pass
+    return None
+
 
 def get_topology(
     agents: list[dict[str, Any]] | None = None,
     workflow_required_agents: list[str] | None = None,
+    *,
+    workflow: str | None = None,
+    trace: RunTrace | None = None,
+    infer_from_trace: bool = False,
 ) -> PipelineTopology:
-    """Build and return the active PipelineTopology from config.yaml."""
-    return PipelineTopology(
-        agents=agents,
+    """
+    Build and return the active PipelineTopology.
+
+    Resolution order:
+      1. Explicit `agents` override.
+      2. Named workflow entry under `pipelines.<workflow>.agents` in `config.yaml`.
+      3. When `infer_from_trace=True` and `trace` contains custom agents not matching
+         the default configured topology, auto-infer roles from `@trace_agent(role=...)`
+         span attributes / prompt role tags.
+      4. Default `pipeline.agents` topology from `config.yaml`.
+    """
+    if agents is not None:
+        return PipelineTopology(
+            agents=agents,
+            workflow_required_agents=workflow_required_agents,
+            pipeline_name=workflow or (trace.workflow if trace else None),
+        )
+
+    wf_name = workflow or (trace.workflow if trace else None)
+    if wf_name:
+        named_agents = _load_named_pipeline_agents(wf_name)
+        if named_agents:
+            return PipelineTopology(
+                agents=named_agents,
+                workflow_required_agents=workflow_required_agents,
+                pipeline_name=wf_name,
+            )
+
+    default_topo = PipelineTopology(
+        agents=None,
         workflow_required_agents=workflow_required_agents,
     )
+
+    if infer_from_trace and trace is not None and trace.steps:
+        default_ids = {n.id for n in default_topo.nodes}
+        trace_ids = {s.agent for s in trace.steps}
+        if trace_ids.isdisjoint(default_ids):
+            inferred = PipelineTopology.from_trace(trace)
+            if inferred is not None:
+                return inferred
+
+    return default_topo

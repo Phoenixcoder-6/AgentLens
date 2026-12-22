@@ -20,14 +20,20 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
+import secrets
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
 from fastapi import Depends, Header, HTTPException, status
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_JWT_SECRET = "agentlens-insecure-default-jwt-secret-key-change-in-production-72"
 
@@ -117,6 +123,206 @@ def register_api_key(
 def clear_api_keys() -> None:
     """Clear registered API keys (used for test teardown)."""
     _API_KEY_REGISTRY.clear()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 3b. Persistent Database-Backed API Key Management (Tier 2)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def hash_api_key(raw_key: str) -> str:
+    """Compute SHA-256 hex digest of a raw API key (never persist raw secrets)."""
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
+def generate_api_key(prefix: str = "al_live") -> str:
+    """Generate a high-entropy API key string with an identifiable prefix."""
+    clean_prefix = prefix.strip("_") or "al_live"
+    return f"{clean_prefix}_{secrets.token_urlsafe(32)}"
+
+
+def _resolve_auth_db(db: Any | None = None) -> Any | None:
+    """Resolve the active storage manager for persistent API key lookups."""
+    if db is not None:
+        return db
+    try:
+        import dashboard.state as _state
+
+        return _state.get_db()
+    except Exception:
+        return None
+
+
+def create_persisted_api_key(
+    name: str,
+    *,
+    user_id: str = "service_account",
+    tenant_id: str = "default",
+    org_id: str = "default",
+    scopes: list[str] | None = None,
+    expires_in_days: int | None = None,
+    prefix: str = "al_live",
+    db: Any | None = None,
+) -> dict[str, Any]:
+    """
+    Mint a new API key, persist only its SHA-256 hash in storage, and return
+    the metadata alongside the one-time raw `api_key`.
+    """
+    target_db = _resolve_auth_db(db)
+    if target_db is None or not hasattr(target_db, "create_api_key"):
+        raise RuntimeError("Active storage backend does not support persistent API keys")
+
+    raw_key = generate_api_key(prefix=prefix)
+    key_id = f"ak_{uuid.uuid4().hex[:12]}"
+    key_prefix = raw_key[:14]
+    key_hash = hash_api_key(raw_key)
+    now = datetime.now(UTC)
+    expires_at = (
+        (now + timedelta(days=int(expires_in_days))).isoformat()
+        if expires_in_days is not None and expires_in_days > 0
+        else None
+    )
+
+    record = target_db.create_api_key(
+        key_id=key_id,
+        key_prefix=key_prefix,
+        key_hash=key_hash,
+        name=name,
+        user_id=user_id,
+        tenant_id=tenant_id,
+        org_id=org_id,
+        scopes=[str(s) for s in (scopes or [ApiScope.RUNS_READ])],
+        created_at=now.isoformat(),
+        expires_at=expires_at,
+    )
+    return {**record, "api_key": raw_key}
+
+
+def rotate_persisted_api_key(
+    key_id: str,
+    *,
+    tenant_id: str | None = None,
+    expires_in_days: int | None = None,
+    db: Any | None = None,
+) -> dict[str, Any] | None:
+    """
+    Revoke an existing persisted API key and issue a replacement key inheriting
+    its name, user_id, tenant_id, org_id, and scopes.
+    """
+    target_db = _resolve_auth_db(db)
+    if target_db is None or not hasattr(target_db, "get_api_key"):
+        return None
+
+    existing = target_db.get_api_key(key_id, tenant_id=tenant_id)
+    if not existing or existing.get("revoked_at") is not None:
+        return None
+
+    revoked = target_db.revoke_api_key(key_id, tenant_id=tenant_id)
+    if not revoked:
+        return None
+
+    return create_persisted_api_key(
+        name=str(existing["name"]),
+        user_id=str(existing.get("user_id") or "service_account"),
+        tenant_id=str(existing.get("tenant_id") or "default"),
+        org_id=str(existing.get("org_id") or "default"),
+        scopes=list(existing.get("scopes") or [ApiScope.RUNS_READ]),
+        expires_in_days=expires_in_days,
+        db=target_db,
+    )
+
+
+def _lookup_db_api_key(
+    raw_key: str, db: Any | None = None
+) -> tuple[SecurityPrincipal | None, str | None]:
+    """
+    Verify `raw_key` against persisted `api_keys` table.
+    Returns (principal, error_reason). If not found in DB, returns (None, None).
+    """
+    target_db = _resolve_auth_db(db)
+    if target_db is None or not hasattr(target_db, "get_api_key_by_hash"):
+        return None, None
+
+    try:
+        record = target_db.get_api_key_by_hash(hash_api_key(raw_key))
+    except Exception:
+        return None, None
+
+    if not record:
+        return None, None
+
+    if record.get("revoked_at") is not None:
+        return None, "API key has been revoked"
+
+    expires_at = record.get("expires_at")
+    if expires_at:
+        try:
+            exp_dt = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=UTC)
+            if datetime.now(UTC) > exp_dt:
+                return None, "API key has expired"
+        except Exception:
+            pass
+
+    try:
+        if hasattr(target_db, "touch_api_key_usage"):
+            target_db.touch_api_key_usage(str(record["key_id"]))
+    except Exception:
+        pass
+
+    return (
+        SecurityPrincipal(
+            user_id=str(record.get("user_id") or "service_account"),
+            tenant_id=str(record.get("tenant_id") or "default"),
+            org_id=str(record.get("org_id") or "default"),
+            scopes=[str(s) for s in (record.get("scopes") or [ApiScope.RUNS_READ])],
+            auth_method="api_key",
+        ),
+        None,
+    )
+
+
+def validate_production_security_config(*, strict: bool = False) -> list[str]:
+    """
+    Audit security configuration for production deployments (`AGENTLENS_ENV=production`).
+    Returns a list of warnings/violations; raises RuntimeError when `strict=True` and issues exist.
+    """
+    issues: list[str] = []
+    env = (os.getenv("AGENTLENS_ENV") or "").strip().lower()
+    is_prod = env in ("prod", "production")
+
+    if is_prod or strict:
+        if _get_jwt_secret() == DEFAULT_JWT_SECRET:
+            issues.append(
+                "AGENTLENS_JWT_SECRET is using the insecure default secret in production."
+            )
+        if not is_auth_enabled():
+            issues.append("AGENTLENS_AUTH_ENABLED is disabled in production.")
+        try:
+            from dashboard.auth import (
+                DEFAULT_DASHBOARD_SECRET,
+                _get_dashboard_secret,
+                is_demo_users_disabled,
+            )
+
+            if _get_dashboard_secret() == DEFAULT_DASHBOARD_SECRET:
+                issues.append(
+                    "AGENTLENS_DASHBOARD_SECRET is using the insecure default secret in production."
+                )
+            if not is_demo_users_disabled():
+                issues.append(
+                    "Default demo dashboard users are still active; set AGENTLENS_DISABLE_DEMO_USERS=1 in production."
+                )
+        except Exception:
+            pass
+
+    for msg in issues:
+        logger.critical("[SecurityAudit] %s", msg)
+
+    if strict and issues:
+        raise RuntimeError("Production security audit failed: " + "; ".join(issues))
+    return issues
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -331,7 +537,7 @@ def get_current_principal(
     # 2. Check X-API-Key or legacy X-AgentLens-Key
     effective_api_key = x_api_key or x_agentlens_key
     if effective_api_key:
-        # Check custom registry
+        # Check custom in-memory registry
         if effective_api_key in _API_KEY_REGISTRY:
             meta = _API_KEY_REGISTRY[effective_api_key]
             return SecurityPrincipal(
@@ -340,6 +546,16 @@ def get_current_principal(
                 org_id=meta["org_id"],
                 scopes=meta["scopes"],
                 auth_method="api_key",
+            )
+
+        # Check persistent DB-backed api_keys table (Tier 2)
+        db_principal, db_error = _lookup_db_api_key(effective_api_key)
+        if db_principal is not None:
+            return db_principal
+        if db_error is not None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=db_error,
             )
 
         # Check configured config.yaml api.api_key

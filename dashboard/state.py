@@ -6,7 +6,10 @@ All DB access, pipeline execution, and caching.
 from __future__ import annotations
 
 import json
+import os
+from collections import OrderedDict
 from dataclasses import dataclass, field
+from typing import Any
 
 from analyzers.arbiter import Arbiter, evidence_from_information_loss
 from analyzers.detection.information_loss import InformationLossResult, InformationLossRule
@@ -16,8 +19,49 @@ from normalizer.normalizer import Normalizer
 from schema.models import AnalysisBundle, EvidenceRecord, RunTrace
 from storage.db import DatabaseManager
 
-# ── Module-level analysis cache (process lifetime) ────────────────────────────
-_analysis_cache: dict[str, AnalysisState] = {}
+
+class _BoundedLRUDict(OrderedDict[str, "AnalysisState"]):
+    """Bounded LRU dict capping in-memory analysis cache size to prevent OOM on long-lived servers."""
+
+    def __init__(self, max_size: int = 500) -> None:
+        super().__init__()
+        self.max_size = max(1, max_size)
+
+    def __setitem__(self, key: str, value: AnalysisState) -> None:
+        if key in self:
+            self.move_to_end(key)
+        super().__setitem__(key, value)
+        while len(self) > self.max_size:
+            self.popitem(last=False)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key in self:
+            self.move_to_end(key)
+            return self[key]
+        return default
+
+
+# ── Module-level bounded LRU analysis cache (Tier 4) ──────────────────────────
+_analysis_cache: dict[str, AnalysisState] = _BoundedLRUDict(
+    max_size=int(os.getenv("AGENTLENS_ANALYSIS_CACHE_MAX_SIZE", "500") or "500")
+)
+
+
+def _resolve_dashboard_tenant(tenant_id: str | None = None) -> str | None:
+    """Resolve effective tenant scope for dashboard helpers when dashboard auth is active."""
+    if tenant_id is not None:
+        return tenant_id
+    try:
+        from dashboard.auth import get_current_user, is_dashboard_auth_enabled
+
+        if is_dashboard_auth_enabled():
+            user = get_current_user()
+            if user is not None and not user.can_view_all_tenants:
+                return user.tenant_id
+    except Exception:
+        pass
+    return None
+
 
 # Estimated cost per token (GPT-4o proxy for display)
 COST_PER_TOKEN = 0.000005  # $0.005 per 1K tokens
@@ -86,15 +130,72 @@ class DiffResult:
     missing_in_b_count: int = 0
 
 
-_db: DatabaseManager | None = None
+_db: Any = None
+_adapter: Any = None
 
 
-def get_db() -> DatabaseManager:
-    global _db
+def get_storage() -> Any:
+    """
+    Return the active polymorphic BaseStorageAdapter resolved via `get_storage_adapter()`.
+    Honors AGENTLENS_DB_URL / DATABASE_URL (PostgreSQL or SQLite), DB_PATH, and config.yaml.
+    """
+    global _adapter
+    if _adapter is None:
+        from storage.base_adapter import get_storage_adapter
+
+        _adapter = get_storage_adapter()
+        _adapter.initialize()
+    return _adapter
+
+
+def get_db() -> Any:
+    """
+    Return the active database manager or storage adapter.
+    - When AGENTLENS_DB_URL / DATABASE_URL points to PostgreSQL, returns the initialized
+      PostgreSQLStorageAdapter.
+    - For SQLite (default), resolves via SQLiteStorageAdapter and returns its underlying
+      DatabaseManager for full backward compatibility.
+    """
+    global _db, _adapter
     if _db is None:
-        _db = DatabaseManager()
-        _db.initialize()
+        import os
+
+        db_url = (os.getenv("AGENTLENS_DB_URL") or os.getenv("DATABASE_URL") or "").strip()
+        if not db_url:
+            try:
+                from config.config_loader import get as cfg_get
+
+                db_url = str(cfg_get("storage", "db_url", "") or "").strip()
+            except Exception:
+                db_url = ""
+
+        if db_url.startswith(("postgresql://", "postgres://")):
+            adapter = get_storage()
+            _db = adapter
+        else:
+            _db = DatabaseManager()
+            _db.initialize()
     return _db
+
+
+def reset_db() -> None:
+    """Reset cached database/adapter singletons (useful when switching backends or in tests)."""
+    global _db, _adapter
+    _db = None
+    _adapter = None
+
+
+def _get_run_hydrated(
+    db: Any,
+    run_id: str,
+    *,
+    tenant_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Fetch a run with transparent >64KB blob hydration when supported by the backend."""
+    try:
+        return db.get_run(run_id, tenant_id=tenant_id, hydrate_blobs=True)
+    except TypeError:
+        return db.get_run(run_id, tenant_id=tenant_id) if tenant_id else db.get_run(run_id)
 
 
 def _extract_topic(trace_json_str: str) -> str:
@@ -234,9 +335,9 @@ def get_steps(run_id: str, tenant_id: str | None = None) -> list[StepRow]:
 
 
 def get_trace_steps(run_id: str) -> list[dict]:
-    """Return full step dicts from trace_json (includes handoff/output state)."""
+    """Return full step dicts from hydrated trace_json (includes handoff/output state)."""
     db = get_db()
-    row = db.get_run(run_id)
+    row = _get_run_hydrated(db, run_id)
     if not row or not row.get("trace_json"):
         return []
     data = json.loads(row["trace_json"])
@@ -492,7 +593,7 @@ def run_full_analysis(run_id: str, db: DatabaseManager | None = None) -> Analysi
     state = AnalysisState()
     try:
         db = db or get_db()
-        row = db.get_run(run_id)
+        row = _get_run_hydrated(db, run_id)
         if not row or not row.get("trace_json"):
             state.error = "trace_json not found"
             state.done = True
@@ -508,7 +609,7 @@ def run_full_analysis(run_id: str, db: DatabaseManager | None = None) -> Analysi
 
         from config.topology import ROLE_GATHERER, ROLE_SYNTHESIZER, get_topology
 
-        topo = get_topology()
+        topo = get_topology(workflow=run.workflow, trace=run, infer_from_trace=True)
         gatherer_id = topo.primary_agent_for_role(ROLE_GATHERER) or "researcher"
         synth_id = topo.primary_agent_for_role(ROLE_SYNTHESIZER) or "writer"
         upstream_id = topo.upstream_agent_for(synth_id) or gatherer_id
@@ -596,16 +697,20 @@ def run_explanation(bundle: AnalysisBundle) -> AnalysisBundle:
 
 def explain_agent_evidence(agent, evidence, bundle):
     """Focused LLM explanation for one agent's extracted evidence metrics."""
-    import os
-
-    from langchain_core.messages import HumanMessage, SystemMessage
-    from langchain_groq import ChatGroq
-
     from config.config_loader import get
+    from config.llm_provider import (
+        PROVIDER_ENV_KEYS,
+        build_chat_model,
+        resolve_llm_provider,
+        resolve_provider_api_key,
+    )
 
-    api_key = os.getenv("GROQ_API_KEY")
-    if not api_key:
-        return "GROQ_API_KEY not set."
+    model_name = str(get("llm", "model") or "openai/gpt-oss-120b")
+    provider = resolve_llm_provider(model_name=model_name)
+    api_key = resolve_provider_api_key(provider)
+    if provider != "ollama" and not api_key:
+        env_var = PROVIDER_ENV_KEYS.get(provider, "AGENTLENS_LLM_API_KEY")
+        return f"{env_var} not set."
 
     is_blamed = bundle and (bundle.primary_agent or "").lower() == agent.lower()
     if bundle:
@@ -637,22 +742,24 @@ def explain_agent_evidence(agent, evidence, bundle):
     )
 
     try:
-        llm = ChatGroq(
-            model=get("llm", "model"),
+        llm = build_chat_model(
+            model_name=model_name,
+            provider=provider,
             temperature=0.0,
             max_tokens=512,
             api_key=api_key,
         )
         resp = llm.invoke(
             [
-                SystemMessage(
-                    content=(
+                {
+                    "role": "system",
+                    "content": (
                         "You are an AI observability analyst. Explain extracted evidence metrics "
                         "for a single agent in a multi-agent research pipeline. "
                         "Be concise, technical, and actionable. Write in flowing prose — no bullet points."
-                    )
-                ),
-                HumanMessage(content=prompt),
+                    ),
+                },
+                {"role": "user", "content": prompt},
             ]
         )
         return str(resp.content)
@@ -660,14 +767,16 @@ def explain_agent_evidence(agent, evidence, bundle):
         return f"LLM error: {exc}"
 
 
-def get_metrics_data() -> dict:
-    """Aggregate per-agent metrics across all runs for the Metrics view."""
+def get_metrics_data(tenant_id: str | None = None) -> dict:
+    """Aggregate per-agent metrics across runs for the Metrics view, optionally tenant-scoped."""
     db = get_db()
-    runs = db.list_runs(limit=200)
+    runs = db.list_runs(limit=200, tenant_id=tenant_id)
     agents: dict[str, dict] = {}
+    steps_fn = getattr(db, "get_steps_for_run", None) or getattr(db, "get_steps", None)
 
     for r in runs:
-        for s in db.get_steps_for_run(r["run_id"]):
+        step_rows = steps_fn(r["run_id"], tenant_id=tenant_id) if steps_fn else []
+        for s in step_rows:
             ag = s.get("agent", "unknown")
             lat = s.get("latency_ms", 0) or 0
             tok = s.get("tokens_total", 0) or 0
@@ -691,15 +800,20 @@ def get_metrics_data() -> dict:
     return result
 
 
-def get_failure_timeline(days: int = 14) -> list[dict]:
+def get_failure_timeline(days: int = 14, tenant_id: str | None = None) -> list[dict]:
     """
-    Return daily P1/P2 failure counts for the last ``days`` days.
+    Return daily P1/P2 failure counts for the last ``days`` days (tenant-scoped when auth active).
 
     Each element: {"date": "YYYY-MM-DD", "p1": int, "p2": int, "total": int}
     Sorted ascending by date.
     """
     db = get_db()
-    runs = db.list_runs(limit=500)
+    eff_tenant = _resolve_dashboard_tenant(tenant_id)
+    runs = (
+        db.list_runs(limit=500, tenant_id=eff_tenant)
+        if eff_tenant is not None
+        else db.list_runs(limit=500)
+    )
 
     # Group by date
     from collections import defaultdict
@@ -737,16 +851,24 @@ def get_failure_timeline(days: int = 14) -> list[dict]:
     return result[-days:]
 
 
-def get_cause_breakdown() -> list[dict]:
+def get_cause_breakdown(tenant_id: str | None = None) -> list[dict]:
     """
-    Return top failure causes across all cached analyses.
+    Return top failure causes across cached analyses (tenant-scoped when auth active).
 
     Each element: {"cause": str, "count": int}  sorted by count descending.
     """
     from collections import Counter
 
+    eff_tenant = _resolve_dashboard_tenant(tenant_id)
+    allowed_run_ids: set[str] | None = None
+    if eff_tenant is not None:
+        db = get_db()
+        allowed_run_ids = {r["run_id"] for r in db.list_runs(limit=1000, tenant_id=eff_tenant)}
+
     counts: Counter[str] = Counter()
-    for cached in _analysis_cache.values():
+    for run_id, cached in _analysis_cache.items():
+        if allowed_run_ids is not None and run_id not in allowed_run_ids:
+            continue
         if cached and cached.bundle and cached.bundle.primary_cause:
             cause = str(cached.bundle.primary_cause.value)
             counts[cause] += 1
@@ -754,16 +876,17 @@ def get_cause_breakdown() -> list[dict]:
     return [{"cause": c, "count": n} for c, n in counts.most_common()]
 
 
-def _load_run_trace(run_id: str) -> RunTrace | None:
-    """Load a full RunTrace from DB trace_json."""
+def _load_run_trace(run_id: str, tenant_id: str | None = None) -> RunTrace | None:
+    """Load a full RunTrace from hydrated DB trace_json, respecting active tenant scope."""
     db = get_db()
-    row = db.get_run(run_id)
+    eff_tenant = _resolve_dashboard_tenant(tenant_id)
+    row = _get_run_hydrated(db, run_id, tenant_id=eff_tenant)
     if not row or not row.get("trace_json"):
         return None
     return RunTrace(**json.loads(row["trace_json"]))
 
 
-def compute_diff(run_id_a: str, run_id_b: str) -> DiffResult:
+def compute_diff(run_id_a: str, run_id_b: str, tenant_id: str | None = None) -> DiffResult:
     """
     Day 26: Align two runs using GraphAligner (Day 24) and score semantic
     similarity using SemanticSimilarityEngine (Day 25).
@@ -772,8 +895,9 @@ def compute_diff(run_id_a: str, run_id_b: str) -> DiffResult:
     """
     from diff_engine import align_traces, score_similarity
 
-    trace_a = _load_run_trace(run_id_a)
-    trace_b = _load_run_trace(run_id_b)
+    eff_tenant = _resolve_dashboard_tenant(tenant_id)
+    trace_a = _load_run_trace(run_id_a, tenant_id=eff_tenant)
+    trace_b = _load_run_trace(run_id_b, tenant_id=eff_tenant)
 
     if trace_a is None or trace_b is None:
         return DiffResult(
@@ -902,13 +1026,18 @@ def get_budget_alert_usd() -> float:
         return 1.00
 
 
-def total_cost_estimate() -> float:
+def total_cost_estimate(tenant_id: str | None = None) -> float:
     """
-    Estimate total LLM cost across all runs (display in header).
+    Estimate total LLM cost across runs (tenant-scoped when dashboard auth is active).
     Logs a WARNING if total estimated cost exceeds llm.budget_alert_usd.
     """
     db = get_db()
-    runs = db.list_runs(limit=500)
+    eff_tenant = _resolve_dashboard_tenant(tenant_id)
+    runs = (
+        db.list_runs(limit=500, tenant_id=eff_tenant)
+        if eff_tenant is not None
+        else db.list_runs(limit=500)
+    )
     total = 0
     for r in runs:
         total += _total_tokens(r["run_id"])
@@ -946,13 +1075,14 @@ def verdict_for_bundle(bundle: AnalysisBundle | None) -> str:
     return "WARNING"
 
 
-def get_causal_graph(run_id: str, db=None):
-    """Return the CausalGraph for a run_id, computing it from trace_json if available."""
+def get_causal_graph(run_id: str, db=None, tenant_id: str | None = None):
+    """Return the CausalGraph for a run_id, computing it from hydrated trace_json if available."""
     from analyzers.causal.fault_tree import CausalGraphEngine
     from schema.models import RunTrace
 
     db = db or get_db()
-    row = db.get_run(run_id)
+    eff_tenant = _resolve_dashboard_tenant(tenant_id)
+    row = _get_run_hydrated(db, run_id, tenant_id=eff_tenant)
     if not row or not row.get("trace_json"):
         return None
     try:
